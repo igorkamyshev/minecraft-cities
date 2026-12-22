@@ -96,15 +96,15 @@ def pave(w, walk, outdoors):
 
 
 class Details:
-    def __init__(self, w, osm, N, D, buildings, keep, drive, axes):
+    def __init__(self, w, osm, N, D, buildings, keep, drive, axes, own, replaced):
         self.w, self.osm, self.N, self.D, self.keep, self.drive, self.axes = w, osm, N, D, keep, drive, axes
         self.shape = N.shape
         self.label = np.zeros(self.shape, np.int32)
-        self.buildings = buildings
+        self.buildings, self.own, self.replaced = buildings, own, replaced
         for n, (_, a) in enumerate(buildings, 1):
             self.label[raster(a.buffer(0.6), self.shape)] = n
         self.top, _ = surface(w)
-        self.used = np.zeros(self.shape, bool)
+        self.used = own.copy()
         self.block_doors()
         self.signs = set()
         self.solid = w.ids(lambda n: not NOT_WALL.search(n))
@@ -118,6 +118,9 @@ class Details:
             xs, zs = np.nonzero((self.label == 0) & (inner > 0) & (self.top > 0))
             self.front.append(np.column_stack([xs, zs, np.full(len(xs), dx), np.full(len(xs), dz), inner[xs, zs]]))
         self.front = np.concatenate(self.front)
+        # на своих зданиях вывески уже есть
+        self.front = self.front[~own[self.front[:, 0], self.front[:, 1]]]
+        self.front = self.front[[buildings[n - 1][0]["id"] not in replaced for n in self.front[:, 4]]]
 
     def block_doors(self):
         """Перед входами ничего не ставим: два блока вокруг каждой двери у земли."""
@@ -220,7 +223,8 @@ class Details:
         skip = {"information", "artwork", "bench", "memorial", "monument", "archaeological_site", "cannon", "tank", "vehicle", "technical_monument"}
         for p, t, n in out:
             kind = next((t[k] for k in keys if t.get(k) not in (None, "yes", "no") and t[k] not in skip), None)
-            if kind and t.get("name") and 0 <= p[0] < self.shape[0] and 0 <= p[1] < self.shape[1]:
+            inside = 0 <= p[0] < self.shape[0] and 0 <= p[1] < self.shape[1]
+            if kind and t.get("name") and inside and not self.own[int(p[0]), int(p[1])]:
                 yield p, t, kind, n
 
     def shop_signs(self):
@@ -602,8 +606,9 @@ class Details:
                 self.add("гидранты")
 
 
-def details(w, osm, N, D, road, buildings, keep, drive, axes):
-    d = Details(w, osm, N, D, buildings, keep, drive, axes)
+def details(w, osm, N, D, road, buildings, keep, drive, axes, own, replaced):
+    """own: клетки своих зданий, replaced: id домов OSM, которые они заменили."""
+    d = Details(w, osm, N, D, buildings, keep, drive, axes, own, replaced)
     d.figures()
     d.objects()
     d.seating_areas()

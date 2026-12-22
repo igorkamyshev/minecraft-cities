@@ -53,7 +53,7 @@ def _payload(buf, pos, tag):
 
 
 def write_nbt(value, name=""):
-    """Тег NBT: bool -> byte, int -> int, float -> float, str, dict, list."""
+    """Тег NBT: bool и np.int8 -> byte, int -> int, float -> float, str, dict, list."""
     tag, body = _encode(value)
     raw = name.encode()
     return bytes([tag]) + struct.pack("<H", len(raw)) + raw + body
@@ -61,6 +61,8 @@ def write_nbt(value, name=""):
 
 def _encode(v):
     if isinstance(v, (bool, np.bool_)):
+        return 1, struct.pack("<b", v)
+    if isinstance(v, np.int8):
         return 1, struct.pack("<b", v)
     if isinstance(v, (int, np.integer)):
         return 3, struct.pack("<i", v)

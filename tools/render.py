@@ -20,9 +20,11 @@ sys.path.insert(0, str(Path(__file__).parent))
 from bedrock import MIN_Y, World  # noqa: E402
 
 COLORS = [  # первое совпадение по имени
-    ("redstone_lamp", (255, 214, 140)),
+    ("redstone_lamp|glowstone", (255, 214, 140)), ("oxidized", (82, 162, 132)), ("light_blue_terracotta", (113, 108, 137)),
+    ("light_gray_terracotta", (135, 107, 98)), ("blue_terracotta", (74, 60, 91)), ("green_terracotta", (76, 83, 42)), ("orange_terracotta", (162, 84, 38)),
+    ("lectern", (170, 135, 80)), ("banner", (120, 60, 40)),
     ("light_gray_stained_glass|gray_stained_glass|glass", (140, 170, 190)), ("light_gray", (142, 142, 135)),
-    ("gray_concrete_powder|gray_concrete|gray_wool", (70, 74, 78)), ("cyan_terracotta", (87, 91, 91)),
+    ("gray_concrete_powder|gray_concrete|gray_wool|gray_carpet", (70, 74, 78)), ("brown", (112, 72, 42)), ("cyan_terracotta", (87, 91, 91)),
     ("white_terracotta", (210, 178, 161)), ("yellow_terracotta", (186, 133, 35)), ("red_terracotta", (143, 61, 47)),
     ("white|quartz|calcite|iron_block", (228, 228, 224)), ("light_blue", (60, 160, 200)), ("yellow", (240, 190, 40)),
     ("cyan", (21, 119, 136)), ("orange", (224, 97, 1)), ("red_nether|nether_brick", (70, 12, 16)), ("lime", (94, 169, 24)),
@@ -30,7 +32,7 @@ COLORS = [  # первое совпадение по имени
     ("red", (150, 33, 33)), ("leaves|azalea|fern|short_grass|tall_grass|bush|vine", (62, 100, 40)), ("grass_block|moss", (95, 140, 60)),
     ("water|kelp|seagrass", (50, 80, 170)), ("deepslate|basalt|tuff", (78, 78, 82)), ("stone_brick|cobble|andesite|gravel", (128, 128, 126)),
     ("diorite|smooth_stone|stone", (165, 165, 165)), ("mud_brick|granite", (150, 105, 80)), ("brick", (150, 90, 75)),
-    ("sand|birch|end_", (218, 205, 155)), ("dark_oak|spruce", (85, 58, 34)), ("oak|barrel|chest|book", (160, 130, 78)),
+    ("sand|birch|end_", (218, 205, 155)), ("prismarine", (99, 156, 151)), ("crimson|smithing", (101, 48, 70)), ("magenta|lilac|amethyst", (170, 80, 170)), ("dark_oak|spruce", (85, 58, 34)), ("oak|barrel|chest|book|wooden_|^trapdoor|^fence_gate|bell|frame|note|scaffolding|daylight", (160, 130, 78)),
     ("mangrove|acacia", (125, 55, 45)), ("cherry", (225, 175, 168)), ("terracotta|hardened_clay", (152, 94, 67)),
     ("dirt|podzol|mud|path", (115, 85, 58)), ("lantern|candle|torch", (250, 200, 90)), ("copper|gold|hay", (200, 150, 60)),
     ("mushroom_stem", (203, 196, 185)), ("jungle|composter|bookshelf|loom|ladder|campfire|crafting", (160, 115, 80)), ("pumpkin", (200, 118, 30)),
@@ -79,12 +81,17 @@ def shapes(w):
             d = st.get("facing_direction", 3)
             idx = {2: np.s_[:, 2:6, 7], 3: np.s_[:, 2:6, 0], 4: np.s_[7, 2:6], 5: np.s_[0, 2:6]}.get(d, np.s_[:, 2:6, 0])
             o[idx] = True
-        elif re.search("fence|_wall$|bars|chain|pane|end_rod|lightning_rod|candle|torch|sign|banner|scaffolding", n):
+        elif re.search("pane$|iron_bars", n):
+            o[3:5] = o[:, :, 3:5] = True
+        elif re.search("fence|_wall$|chain|end_rod|lightning_rod|candle|torch|sign|banner|scaffolding", n):
             o[3:5, :, 3:5] = True
         elif re.search("lantern|pot$|button|hook|bell|skull|head$", n):
             o[2:6, 0:5, 2:6] = True
-        elif re.search("door", n):
-            o[:, :, 0:2] = True
+        elif re.search("door", n):  # закрытое полотно; открытое повёрнуто к петле
+            side = {"south": 0, "west": 1, "north": 2, "east": 3}.get(st.get("minecraft:cardinal_direction"), 1)
+            if st.get("open_bit"):
+                side = (side + (-1 if st.get("door_hinge_bit") else 1)) % 4
+            o[[np.s_[0:2], np.s_[:, :, 0:2], np.s_[6:8], np.s_[:, :, 6:8]][side]] = True
         elif re.search("grass$|fern|flower|tulip|poppy|dandelion|daisy|bluet|allium|bush$|lilac|peony|sapling|mushroom$|cornflower|lily|orchid", n):
             o[3:5, 0:6, 3:5] = o[1:7:3, 0:4, 1:7:3] = True
         else:
