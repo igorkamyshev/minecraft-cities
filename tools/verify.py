@@ -4,7 +4,8 @@
 # ///
 """Сверяет собранный мир с исходными данными OSM.
 
-uv run tools/verify.py belgrade-pilot
+uv run tools/verify.py belgrade-pilot                 готовый мир
+uv run tools/verify.py belgrade-pilot arnis.mcworld   мир сразу после Arnis, для сравнения
 """
 import json
 import math
@@ -14,14 +15,15 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-import shapely
-from shapely.geometry import LineString, MultiPolygon, Polygon
-from shapely.ops import polygonize, unary_union
+from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 
 sys.path.insert(0, str(Path(__file__).parent))
 from bedrock import MIN_Y, World  # noqa: E402
+from geo import ROOT, Frame  # noqa: E402
+from osm import Osm, components, raster  # noqa: E402
+from smooth import surface  # noqa: E402
 
-ROOT = Path(__file__).parent.parent
 VEG = re.compile(r"leaves|_log$|_wood$|grass$|fern|flower|azalea|bush|tulip|poppy|dandelion|daisy|bluet|orchid|allium"
                  r"|vine|mushroom$|sapling|snow_layer|petals|cornflower|lilac|peony|leaf_litter|carpet$|rose|web|light_block")
 NOT_GROUND = re.compile(r"air$|water|seagrass|kelp|sea_pickle|lantern|fence|wall$|bars|chain|_pane|torch|banner|button"
@@ -31,89 +33,6 @@ FOOTWAY = re.compile(CARRIAGEWAY.pattern + r"|^(smooth_stone|polished_andesite|s
                      r"|red_terracotta|red_concrete|dirt|grass_path|brick_block)$|stairs$")
 ROOFLIKE = re.compile(r"slab$|stairs$")
 WALK = {"footway", "path", "pedestrian", "steps", "cycleway"}
-
-
-def load(area):
-    env = dict(re.findall(r"^(\w+)=(.+)$", (ROOT / f"areas/{area}.env").read_text(), re.M))
-    s, w, n, e = map(float, env["BBOX"].split(","))
-    return env, (s, w, n, e)
-
-
-class Osm:
-    def __init__(self, path, bbox, size):
-        self.s, self.w, self.n, self.e = bbox
-        self.X, self.Z = size
-        els = json.loads(path.read_text())["elements"]
-        self.nodes = {x["id"]: self.xz(x["lat"], x["lon"]) for x in els if x["type"] == "node"}
-        self.point_tags = [(x["id"], x["tags"]) for x in els if x["type"] == "node" and x.get("tags")]
-        self.ways = {x["id"]: x for x in els if x["type"] == "way"}
-        self.rels = [x for x in els if x["type"] == "relation"]
-
-    def xz(self, lat, lon):
-        return ((lon - self.w) / (self.e - self.w) * self.X, (self.n - lat) / (self.n - self.s) * self.Z)
-
-    def line(self, way):
-        return [self.nodes[i] for i in way["nodes"] if i in self.nodes]
-
-    def area(self, el):
-        """Полигон в блоках для пути или мультиполигона."""
-        if el["type"] == "way":
-            p = self.line(el)
-            return Polygon(p).buffer(0) if len(p) > 3 and p[0] == p[-1] else None
-        rings = {"outer": [], "inner": []}
-        for m in el.get("members", []):
-            if m["type"] == "way" and m["ref"] in self.ways:
-                p = self.line(self.ways[m["ref"]])
-                if len(p) > 1:
-                    rings["inner" if m.get("role") == "inner" else "outer"].append(LineString(p))
-        a = unary_union(list(polygonize(unary_union(rings["outer"])))) if rings["outer"] else None
-        if a and rings["inner"]:
-            a = a.difference(unary_union(list(polygonize(unary_union(rings["inner"])))))
-        return a or None
-
-    def tagged(self, key):
-        members = set()
-        for r in self.rels:
-            if key in r.get("tags", {}) and (a := self.area(r)):
-                members |= {m["ref"] for m in r["members"]}
-                yield r, a
-        for w in self.ways.values():
-            if key in w.get("tags", {}) and w["id"] not in members and (a := self.area(w)):
-                yield w, a
-
-
-def raster(geom, shape):
-    """Маска блоков, чей центр лежит внутри геометрии."""
-    out = np.zeros(shape, bool)
-    if geom is None or geom.is_empty:
-        return out
-    x0, z0, x1, z1 = (int(math.floor(v)) for v in geom.bounds)
-    x0, z0, x1, z1 = max(x0, 0), max(z0, 0), min(x1 + 1, shape[0] - 1), min(z1 + 1, shape[1] - 1)
-    if x0 > x1 or z0 > z1:
-        return out
-    gx, gz = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(z0, z1 + 1) + 0.5, indexing="ij")
-    out[x0 : x1 + 1, z0 : z1 + 1] = shapely.contains_xy(geom, gx, gz)
-    return out
-
-
-def components(mask):
-    """Связные области маски (4-связность): массив меток и размеры."""
-    label = np.zeros(mask.shape, np.int32)
-    sizes = [0]
-    for sx, sz in zip(*np.nonzero(mask)):
-        if label[sx, sz]:
-            continue
-        k, stack, n = len(sizes), [(sx, sz)], 0
-        label[sx, sz] = k
-        while stack:
-            x, z = stack.pop()
-            n += 1
-            for a, b in ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)):
-                if 0 <= a < mask.shape[0] and 0 <= b < mask.shape[1] and mask[a, b] and not label[a, b]:
-                    label[a, b] = k
-                    stack.append((a, b))
-        sizes.append(n)
-    return label, sizes
 
 
 PASS = re.compile(r"^air$|carpet$|_door$|^wooden_door$|light_block|torch|banner|button|pressure|sign$|short_grass|tall_grass"
@@ -182,30 +101,94 @@ def walk_check(w, rows, shape):
             upper += any(got[1:])
             every += all(got)
         if not got[0]:
-            shut.append(f"{e['id']} {e['tags'].get('name') or e['tags'].get('addr:housenumber') or ''} x={int(a.centroid.x)} z={int(a.centroid.y)}")
+            shut.append(f"{e['id']} {e['tags'].get('name') or e['tags'].get('addr:housenumber') or ''} x={int(a.centroid.x) + w.ox} z={int(a.centroid.y) + w.oz}")
     print(f"пешком с улицы: на первый этаж можно войти в {ground} из {total} домов")
     print(f"домов с несколькими этажами {multi}: на второй этаж или выше пройти можно в {upper}, на все этажи в {every}")
     if shut:
         print("  не войти:", "; ".join(shut))
 
 
-def main(area):
-    env, bbox = load(area)
+def walls(osm, buildings):
+    """Доля длины стен, идущих вдоль сетки: ровно и с отклонением до 3 градусов."""
+    total = exact = near = 0.0
+    for _, a in buildings:
+        for poly in getattr(a, "geoms", [a]):
+            p = np.array(poly.exterior.coords)
+            d = np.abs(np.diff(p, axis=0))
+            n = np.hypot(*d.T)
+            off = np.degrees(np.arctan2(d.min(axis=1), d.max(axis=1)))
+            total += n.sum()
+            exact += n[d.min(axis=1) < 0.5].sum()
+            near += n[off <= 3].sum()
+    return exact / total, near / total
+
+
+def road_steps(w, osm, shape, bmask):
+    """Идёт по осям улиц блок за блоком и считает места, где без прыжка не пройти (выше полублока)."""
+    top, _ = surface(w)
+    i, k = np.indices(top.shape)
+    here = w.blocks[i, top, k]
+    half = w.ids(lambda n: n.endswith("_slab") or n.endswith("stairs"))
+    flat = w.ids(lambda n: n == "rail" or n.endswith(("_carpet", "_pressure_plate")))
+    height = 2 * top - half[here] - 2 * flat[here]
+    stat = {}
+    for way in osm.ways.values():
+        t = way.get("tags", {})
+        kind = t.get("highway")
+        p = osm.line(way)
+        if not kind or len(p) < 2 or {"tunnel", "bridge", "area"} & set(t) or kind in ("elevator", "corridor", "steps"):
+            continue
+        ln = LineString(p)
+        prev = None
+        for d in np.arange(0, ln.length, 0.5):
+            q = ln.interpolate(d)
+            c = (int(q.x), int(q.y))
+            if not (0 <= q.x < shape[0] and 0 <= q.y < shape[1]) or bmask[c] or top[c] <= 0:
+                prev = None
+                continue
+            if prev and c != prev:
+                st = stat.setdefault("тротуары и дорожки" if kind in WALK - {"pedestrian"} else "пешеходные улицы" if kind == "pedestrian" else "проезжая часть", [0, 0, []])
+                st[0] += 1
+                if 2 <= abs(height[c] - height[prev]) <= 4:
+                    st[1] += 1
+                    st[2].append((c[0] + w.ox, c[1] + w.oz))
+            prev = c
+    for k, (n, bad, where) in stat.items():
+        print(f"  {k:20} шагов {n:6}, из них прыжков {bad} ({bad / n:.2%})  {where[:6]}")
+
+
+def signs(w):
+    """Таблички: у каждой есть и блок, и текст."""
+    blocks = w.ids(lambda n: n.endswith("wall_sign") or n.endswith("standing_sign"))[w.blocks]
+    have = {(int(x) + w.ox, int(y) + MIN_Y, int(z) + w.oz) for x, y, z in np.argwhere(blocks)}
+    data = {}
+    for pos, (_, raw) in w.entities.items():
+        if b"\x02\x00id\x04\x00Sign" in raw:
+            m = re.search(rb"FrontText.*?\x08\x04\x00Text(..)", raw, re.S)
+            n = int.from_bytes(m[1], "little")
+            data[tuple(map(int, pos))] = raw[m.end() : m.end() + n].decode()
+    lines = [ln for t in data.values() for ln in t.split("\n")]
+    print(f"табличек {len(have)}, с текстом {sum(bool(data.get(p)) for p in have)}, данных без блока {len(set(data) - have)}, самая длинная строка {max(map(len, lines), default=0)}")
+    for p, t in list(data.items())[:: max(1, len(data) // 6)][:6]:
+        print("  ", p, t.replace("\n", " / "))
+
+
+def main(area, file=None):
+    frame = Frame(area)
+    env = frame.env
     out = ROOT / "out" / area
-    mcworld = next(out.glob("*.mcworld"))
-    meta = json.loads(__import__("zipfile").ZipFile(mcworld).read("metadata.json"))
-    X, Z = meta["maxMcX"] + 1, meta["maxMcZ"] + 1
-    w = World(mcworld, X, Z)
-    B = w.blocks[:X, :, :Z]
-    osm = Osm(out / "osm.json", bbox, (X, Z))
+    mcworld = out / (file or f"{area}.mcworld")
+    w = World(mcworld)
+    B = w.blocks
+    X, _, Z = B.shape
     shape = (X, Z)
-    print(f"== Мир: {mcworld.name}, {mcworld.stat().st_size / 1e6:.1f} МБ, {X}×{Z} блоков")
-    print(f"имя «{w.level_name}», версия {w.level['InventoryVersion']}, записей {w.records}, вне области {w.outside}")
+    osm = Osm(out / "osm-fixed.json", frame, w)
+    print(f"== Мир: {mcworld.name}, {mcworld.stat().st_size / 1e6:.1f} МБ, x {frame.x0}..{frame.x1}, z {frame.z0}..{frame.z1}")
+    print(f"имя «{(w.root / 'levelname.txt').read_text('utf-8')}», блоков-сущностей {len(w.entities)}")
 
     solid = w.ids(lambda n: not VEG.search(n) and not NOT_GROUND.search(n))
     water = w.ids(lambda n: bool(re.search(r"water|seagrass|kelp|sea_pickle", n)))
     air = w.ids(lambda n: n == "air")
-    w.blocks = B
     top_any, top_solid, top_water = w.top(~air), w.top(solid), w.top(water)
 
     buildings = [(e, a) for e, a in osm.tagged("building") if e["tags"]["building"] not in ("no", "roof")]
@@ -213,10 +196,15 @@ def main(area):
     river_poly = unary_union([a for e, a in osm.tagged("natural") if e["tags"]["natural"] == "water"])
     river_osm = raster(river_poly, shape)
     river_mc = top_water > top_solid
+    field = np.zeros(shape, bool)
+    field[max(frame.x0 - w.ox, 0) : frame.x1 - w.ox + 1, max(frame.z0 - w.oz, 0) : frame.z1 - w.oz + 1] = True
+    x0, z0, x1, z1 = frame.x0 - w.ox, frame.z0 - w.oz, frame.x1 - w.ox + 1, frame.z1 - w.oz + 1
+    inner = Polygon([(x0, z0), (x1, z0), (x1, z1), (x0, z1)])
+    exact, near = walls(osm, [b for b in buildings if inner.contains(b[1])])
+    print(f"стены вдоль сетки: ровно {exact:.0%} длины, с отклонением до 3° {near:.0%}")
 
     print("\n== Рельеф")
-    print("столбцов без единого блока:", int((top_any == -999).sum()))
-    land = ~river_mc & ~bmask
+    print("столбцов без единого блока:", int((top_any[field] == -999).sum()))
     hollow = np.argmax(~air[B[:, 1:, :]], axis=1)
     # Arnis кладёт корку в 3 блока над пустотой, её верх и есть земля (даже под домами и деревьями)
     ground = np.where(hollow > 0, hollow + 1 + MIN_Y + 2, top_solid)
@@ -224,7 +212,7 @@ def main(area):
     print("земля, Y: мин %d, 5%% %d, медиана %d, 95%% %d, макс %d" % (g.min(), *np.percentile(g, [5, 50, 95]), g.max()))
     both = (hollow[1:] > 0) & (hollow[:-1] > 0)
     print("обрывов земли в 4+ блока между соседними столбцами:", int((np.abs(np.diff(ground, axis=0))[both] >= 4).sum()))
-    print(f"пустота между бедроком и грунтом: {np.mean(hollow > 0):.0%} столбцов, медиана {np.median(hollow[hollow > 0]):.0f} блоков")
+    print(f"пустота между бедроком и грунтом: {np.mean(hollow[field] > 0):.0%} столбцов, медиана {np.median(hollow[hollow > 0]):.0f} блоков")
 
     print("\n== Река")
     levels = Counter(top_water[river_mc].tolist())
@@ -232,16 +220,17 @@ def main(area):
     main_y = levels.most_common(1)[0][0]
     bed = np.where(river_mc, top_water - top_solid, 0)[river_mc & (top_water == main_y)]
     print(f"глубина: медиана {np.median(bed):.0f}, макс {bed.max()}")
-    print(f"вода внутри реки по OSM: {np.mean(river_mc[river_osm]):.1%} из {river_osm.sum()} столбцов")
+    print(f"вода внутри реки по OSM: {np.mean(river_mc[river_osm & field]):.1%} из {(river_osm & field).sum()} столбцов")
     stray = river_mc & (top_water == main_y) & ~raster(river_poly.buffer(2), shape)
     lab, sizes = components(stray)
     print(f"вода на уровне реки там, где по OSM суша: {stray.sum()} столбцов")
     for k in sorted(range(1, len(sizes)), key=lambda k: -sizes[k])[:8]:
         if sizes[k] >= 20:
             xs, zs = np.nonzero(lab == k)
-            print(f"  лужа {sizes[k]} блоков около x={int(xs.mean())} z={int(zs.mean())}")
+            print(f"  лужа {sizes[k]} блоков около x={int(xs.mean()) + w.ox} z={int(zs.mean()) + w.oz}")
 
     print("\n== Дороги")
+    crust, _ = surface(w)
     stat = {}
     for way in osm.ways.values():
         kind = way.get("tags", {}).get("highway")
@@ -253,24 +242,26 @@ def main(area):
         for d in np.arange(0, ln.length, 2.0):
             pt = ln.interpolate(d)
             x, z = int(pt.x), int(pt.y)
-            if not (0 <= x < X and 0 <= z < Z):
+            if not (0 <= x < X and 0 <= z < Z) or top_solid[x, z] == -999:
                 prev = None
                 continue
             if kind in ("crossing", "traffic_signals", "bus_stop"):
                 break
             st = stat.setdefault(kind, Counter())
             st["n"] += 1
+            y = top_solid[x, z]
             if river_mc[x, z]:
                 st["вода"] += 1
             elif bmask[x, z]:
                 st["здание"] += 1
             elif (FOOTWAY if kind in WALK else CARRIAGEWAY).search(name := w.names[B[x, top_solid[x, z] - MIN_Y, z]]):
                 st["ок"] += 1
-            elif ROOFLIKE.search(name):
+            elif ROOFLIKE.search(name) and y - MIN_Y > crust[x, z]:
                 st["крыша"] += 1
+            elif ROOFLIKE.search(name):
+                st["ок"] += 1
             else:
                 st["прочее"] += 1
-            y = top_solid[x, z]
             if prev is not None and not bmask[x, z] and abs(y - prev) >= 3 and kind not in ("steps",):
                 st["скачок"] += 1
             prev = None if bmask[x, z] else y
@@ -278,13 +269,19 @@ def main(area):
         n = c["n"]
         print(f"  {k:13} точек {n:5}  покрытие {c['ок'] / n:4.0%}  под крышей {c['крыша'] / n:4.0%}  прочее {c['прочее'] / n:4.0%}  в здании {c['здание'] / n:4.0%}  вода {c['вода'] / n:4.0%}  скачки ≥3 бл. {c['скачок']}")
 
+    print("прыжки по осям улиц:")
+    road_steps(w, osm, shape, bmask)
+
+    print("\n== Таблички")
+    signs(w)
+
     print("\n== Здания")
     door = w.ids(lambda n: n.endswith("door") and "trap" not in n)
     has_door = door[B].any(axis=1)
     rows = []
     for e, a in buildings:
         m = raster(a, shape)
-        if m.sum() < 12 or not Polygon([(0, 0), (X, 0), (X, Z), (0, Z)]).contains(a):
+        if m.sum() < 12 or not inner.contains(a):
             continue
         ring = raster(a.buffer(4).difference(a.buffer(1)), shape) & ~bmask & ~river_mc
         base = np.median(top_solid[ring]) if ring.any() else np.median(top_solid[m])
@@ -303,16 +300,17 @@ def main(area):
 
     named = [r for r in rows if r[0]["tags"].get("name")]
     for e, a, n, h, hm, dr in sorted(named, key=lambda r: -r[2])[:14]:
-        print(f"    {e['tags']['name'][:48]:48} этажей в OSM {e['tags'].get('building:levels', '?'):>2}  высота {h:.0f}  x={a.centroid.x:.0f} z={a.centroid.y:.0f}")
+        print(f"    {e['tags']['name'][:48]:48} этажей в OSM {e['tags'].get('building:levels', '?'):>2}  высота {h:.0f}  x={a.centroid.x + w.ox:.0f} z={a.centroid.y + w.oz:.0f}")
     walk_check(w, rows, shape)
 
     print("\n== Точка появления")
     sx, sy, sz = (w.level[k] for k in ("SpawnX", "SpawnY", "SpawnZ"))
-    colnames = [w.names[i] for i in B[sx, :, sz]]
+    ax, az = sx - w.ox, sz - w.oz
+    colnames = [w.names[i] for i in B[ax, :, az]]
     body = [colnames[sy - MIN_Y + i] for i in (0, 1)]
     roof = [n for n in colnames[sy - MIN_Y + 2 :] if n != "air" and not VEG.search(n)]
-    print(f"({sx}, {sy}, {sz}); блоки на месте игрока: {body}; сверху: {roof[:3] or 'открытое небо'}; грунт Y={top_solid[sx, sz]}")
-    ok = all(b == "air" or VEG.search(b) for b in body) and not roof and not bmask[sx, sz]
+    print(f"({sx}, {sy}, {sz}); блоки на месте игрока: {body}; сверху: {roof[:3] or 'открытое небо'}; грунт Y={top_solid[ax, az]}")
+    ok = all(b == "air" or VEG.search(b) for b in body) and not roof and not bmask[ax, az]
     print("точка появления свободна:", "да" if ok else "НЕТ")
 
     print("\n== Ориентиры")
@@ -326,8 +324,8 @@ def main(area):
             base = np.median(top_solid[ring])
             c = a.centroid
             mats = Counter(w.names[B[x, top_solid[x, z] - MIN_Y, z]] for x, z in zip(*np.nonzero(m))).most_common(3)
-            print(f"  {nm}: x={c.x:.0f} z={c.y:.0f}, площадь {m.sum()}, высота {top_solid[m].max() - base:.0f}, верх: {mats}")
+            print(f"  {nm}: x={c.x + w.ox:.0f} z={c.y + w.oz:.0f}, площадь {m.sum()}, высота {top_solid[m].max() - base:.0f}, верх: {mats}")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "belgrade-pilot")
+    main(*sys.argv[1:] or ["belgrade-pilot"])

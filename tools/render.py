@@ -2,15 +2,15 @@
 # requires-python = ">=3.10,<3.13"
 # dependencies = ["amulet-leveldb", "numpy", "pillow"]
 # ///
-"""Изометрический вид куска мира в PNG, чтобы смотреть на здания без игры.
+"""Виды мира в PNG, чтобы смотреть на город без игры. Координаты как в игре.
 
-uv run tools/render.py out/belgrade-pilot/belgrade-pilot.mcworld x0 z0 x1 z1 out/belgrade-pilot/view.png
-Смотрим с юго-востока. Цвета приблизительные: это не текстуры игры.
+uv run tools/render.py <мир> iso x0 z0 x1 z1 вид.png        изометрия с юго-востока
+uv run tools/render.py <мир> eye x z поворот [x z поворот ...] вид.png  глазами игрока: 0 юг, 90 запад, 180 север, 270 восток
+uv run tools/render.py <мир> map вид.png                     вид сверху в осях мира
+Цвета и формы приблизительные: это не текстуры игры.
 """
-import json
 import re
 import sys
-import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from bedrock import MIN_Y, World  # noqa: E402
 
 COLORS = [  # первое совпадение по имени
+    ("redstone_lamp", (255, 214, 140)),
     ("light_gray_stained_glass|gray_stained_glass|glass", (140, 170, 190)), ("light_gray", (142, 142, 135)),
     ("gray_concrete_powder|gray_concrete|gray_wool", (70, 74, 78)), ("cyan_terracotta", (87, 91, 91)),
     ("white_terracotta", (210, 178, 161)), ("yellow_terracotta", (186, 133, 35)), ("red_terracotta", (143, 61, 47)),
@@ -31,7 +32,10 @@ COLORS = [  # первое совпадение по имени
     ("diorite|smooth_stone|stone", (165, 165, 165)), ("mud_brick|granite", (150, 105, 80)), ("brick", (150, 90, 75)),
     ("sand|birch|end_", (218, 205, 155)), ("dark_oak|spruce", (85, 58, 34)), ("oak|barrel|chest|book", (160, 130, 78)),
     ("mangrove|acacia", (125, 55, 45)), ("cherry", (225, 175, 168)), ("terracotta|hardened_clay", (152, 94, 67)),
-    ("dirt|podzol|mud|path", (115, 85, 58)), ("lantern|candle|torch", (250, 200, 90)), ("copper|gold", (200, 140, 60)),
+    ("dirt|podzol|mud|path", (115, 85, 58)), ("lantern|candle|torch", (250, 200, 90)), ("copper|gold|hay", (200, 150, 60)),
+    ("mushroom_stem", (203, 196, 185)), ("jungle|composter|bookshelf|loom|ladder|campfire|crafting", (160, 115, 80)), ("pumpkin", (200, 118, 30)),
+    ("clay|iron|chain|rail|cauldron|anvil|hopper|lightning_rod|smoker|furnace|lever|tripwire|structure|bed$", (150, 155, 160)),
+    ("pot$|potted|poppy|tulip|rose|peony|petals|allium|flower", (190, 80, 70)), ("bamboo", (190, 175, 80)), ("dandelion|sunflower", (240, 200, 60)),
 ]
 
 
@@ -42,10 +46,113 @@ def color(name):
     return (180, 120, 180)
 
 
-def main(path, x0, z0, x1, z1, out, s=6):
-    meta = json.loads(zipfile.ZipFile(path).read("metadata.json"))
-    w = World(path, meta["maxMcX"] + 1, meta["maxMcZ"] + 1)
-    box = w.blocks[x0:x1, :, z0:z1]
+def shapes(w):
+    """Форма каждого блока как сетка 8×8×8 (x, y, z)."""
+    out = np.zeros((len(w.names), 8, 8, 8), bool)
+    for i, (n, st) in enumerate(zip(w.names, w.states)):
+        o = out[i]
+        if n == "air" or "light_block" in n:
+            continue
+        if re.search("slab$", n) and "double" not in n:
+            o[:, slice(4, 8) if st.get("minecraft:vertical_half") == "top" else slice(0, 4)] = True
+        elif n.endswith("stairs"):
+            up = st.get("upside_down_bit")
+            o[:, slice(4, 8) if up else slice(0, 4)] = True
+            half = slice(0, 4) if up else slice(4, 8)
+            d = st.get("weirdo_direction", 0)  # 0 восток, 1 запад, 2 юг, 3 север: где высокая сторона
+            if d < 2:
+                o[slice(4, 8) if d == 0 else slice(0, 4), half] = True
+            else:
+                o[:, half, slice(4, 8) if d == 2 else slice(0, 4)] = True
+        elif re.search("carpet|snow_layer|pressure_plate|rail$|lily_pad", n):
+            o[:, 0] = True
+        elif re.search("trapdoor", n):
+            if st.get("open_bit"):
+                d = st.get("direction", 0)  # 0 восток, 1 запад, 2 юг, 3 север: куда открыт
+                if d < 2:
+                    o[0 if d == 0 else 7] = True
+                else:
+                    o[:, :, 0 if d == 2 else 7] = True
+            else:
+                o[:, 7 if st.get("upside_down_bit") else 0] = True
+        elif re.search("wall_sign|wall_banner|ladder", n):
+            d = st.get("facing_direction", 3)
+            idx = {2: np.s_[:, 2:6, 7], 3: np.s_[:, 2:6, 0], 4: np.s_[7, 2:6], 5: np.s_[0, 2:6]}.get(d, np.s_[:, 2:6, 0])
+            o[idx] = True
+        elif re.search("fence|_wall$|bars|chain|pane|end_rod|lightning_rod|candle|torch|sign|banner|scaffolding", n):
+            o[3:5, :, 3:5] = True
+        elif re.search("lantern|pot$|button|hook|bell|skull|head$", n):
+            o[2:6, 0:5, 2:6] = True
+        elif re.search("door", n):
+            o[:, :, 0:2] = True
+        elif re.search("grass$|fern|flower|tulip|poppy|dandelion|daisy|bluet|allium|bush$|lilac|peony|sapling|mushroom$|cornflower|lily|orchid", n):
+            o[3:5, 0:6, 3:5] = o[1:7:3, 0:4, 1:7:3] = True
+        else:
+            o[:] = True
+    return out
+
+
+def eye(w, x, z, yaw, y=None, size=(720, 405), fov=75, far=150):
+    """Вид глазами игрока трассировкой лучей."""
+    pal, occ = np.array([color(n) for n in w.names], float), shapes(w)
+    if y is None:  # встаём на землю: первый воздух над коркой грунта
+        col = w.blocks[x - w.ox, :, z - w.oz] != w.air
+        base = int(np.argmax(col[1:])) + 1
+        y = base + int(np.argmin(col[base:])) + MIN_Y
+    W, H = size
+    a = np.radians(yaw)
+    fwd, right = np.array([-np.sin(a), 0, np.cos(a)]), np.array([-np.cos(a), 0, -np.sin(a)])
+    k = np.tan(np.radians(fov / 2))
+    u, v = np.meshgrid((np.arange(W) + 0.5) / W * 2 - 1, 1 - (np.arange(H) + 0.5) / H * 2)
+    d = fwd + (u * k)[..., None] * right + (v * k * H / W)[..., None] * np.array([0, 1, 0])
+    d = (d / np.linalg.norm(d, axis=-1, keepdims=True)).reshape(-1, 3)
+    pos = np.array([x - w.ox + 0.5, y - MIN_Y + 1.62, z - w.oz + 0.5])
+    img = np.empty((W * H, 3))
+    img[:] = (170, 200, 235)
+    t, live = np.full(W * H, 0.05), np.arange(W * H)
+    last = np.zeros((W * H, 3), int)
+    lim = np.array(w.blocks.shape)
+    while len(live):
+        p = pos + d[live] * t[live][:, None]
+        ok = ((p >= 0) & (p < lim)).all(axis=1) & (t[live] < far)
+        live, p = live[ok], p[ok]
+        cell = p.astype(int)
+        ids = w.blocks[cell[:, 0], cell[:, 1], cell[:, 2]]
+        sub = ((p - cell) * 8).astype(int)
+        fine = cell * 8 + sub
+        hit = occ[ids, sub[:, 0], sub[:, 1], sub[:, 2]]
+        if hit.any():
+            h = live[hit]
+            step = fine[hit] != last[h]
+            shade = np.where(step[:, 1], np.where(d[h, 1] < 0, 1.0, 0.5), np.where(step[:, 0], 0.62, 0.8))
+            f = p[hit] - cell[hit]
+            edge = ((f < 0.04) | (f > 0.96)).sum(axis=1) >= 2
+            noise = 0.96 + 0.08 * ((cell[hit] * (73, 151, 283)).sum(axis=1) % 7) / 6
+            fog = np.clip(t[h] / far, 0, 1)[:, None] ** 2
+            c = pal[ids[hit]] * (shade * noise * np.where(edge, 0.86, 1))[:, None]
+            img[h] = c * (1 - fog) + np.array([170, 200, 235]) * fog
+        last[live] = fine
+        live = live[~hit]
+        t[live] += np.maximum(0.05, t[live] * 0.0035)
+    return Image.fromarray(img.reshape(H, W, 3).clip(0, 255).astype(np.uint8))
+
+
+def topmap(w):
+    vis = w.ids(lambda n: n != "air" and "light_block" not in n)
+    top = w.top(vis)
+    i, k = np.indices(top.shape)
+    ids = w.blocks[i, np.clip(top - MIN_Y, 0, None), k]
+    pal = np.array([color(n) for n in w.names], float)
+    h = np.where(top < -900, 0, top).astype(float)
+    shade = 1 + np.clip(h - np.roll(h, 1, axis=0) + h - np.roll(h, 1, axis=1), -4, 4) * 0.05
+    img = np.where((top < -900)[..., None], 255, (pal[ids] * shade[..., None]).clip(0, 255))
+    seen = np.nonzero(top > -900)
+    img = img[seen[0].min() : seen[0].max() + 1, seen[1].min() : seen[1].max() + 1]
+    return Image.fromarray(img.transpose(1, 0, 2).astype(np.uint8))
+
+
+def iso(w, x0, z0, x1, z1, s=6):
+    box = w.blocks[x0 - w.ox : x1 - w.ox, :, z0 - w.oz : z1 - w.oz]
     vis = w.ids(lambda n: n != "air" and "light_block" not in n)
     pal = np.array([color(n) for n in w.names], float)
     mask = vis[box]
@@ -74,10 +181,22 @@ def main(path, x0, z0, x1, z1, out, s=6):
             img[py + h : py + h + s, px - s : px] = c * 0.8
         if face_e[x, y, z]:
             img[py + h : py + h + s, px : px + s] = c * 0.62
-    Image.fromarray(img).save(out)
-    print(out, img.shape[1], "×", img.shape[0])
+    return Image.fromarray(img)
 
 
 if __name__ == "__main__":
-    a = sys.argv
-    main(a[1], *map(int, a[2:6]), a[6])
+    world, mode, *a = sys.argv[1:]
+    w = World(world)
+    if mode == "iso":
+        im, out = iso(w, *map(int, a[:4])), a[4]
+    elif mode == "eye":  # можно несколько видов сразу: x z поворот x z поворот ... файл
+        out = a[-1]
+        views = [eye(w, *map(int, a[i : i + 3])) for i in range(0, len(a) - 1, 3)]
+        W, H = views[0].size
+        im = Image.new("RGB", (W * min(2, len(views)), H * ((len(views) + 1) // 2)))
+        for i, v in enumerate(views):
+            im.paste(v, (i % 2 * W, i // 2 * H))
+    else:
+        im, out = topmap(w), a[0]
+    im.save(out)
+    print(out, *im.size)
