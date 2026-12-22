@@ -31,7 +31,7 @@ def main(area):
     walk, drive, keep, axes = street_zones(osm, shape)
     pave(w, walk, outdoors)
     N, D, road = smooth(w, outdoors)
-    site, replaced = build(w, osm, N, D, road, frame.env.get("BUILDINGS", "").strip('"'))
+    site, replaced = build(w, osm, N, D, road, frame.env.get("BUILDINGS", ""))
     D &= ~site.own
     details(w, osm, N, D, road, buildings, keep, drive, axes, site.own, replaced)
     if errors := check(site):

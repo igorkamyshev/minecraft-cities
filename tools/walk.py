@@ -118,28 +118,34 @@ def loose(site, x0, z0, x1, z1):
     return out
 
 
-def check(site):
+def check(site, edges=(44, 104, 280)):
     """Проверяет все здания. Возвращает список ошибок."""
     errors = []
     w = site.w
     for title in dict.fromkeys(r[0] for r in site.rooms):
         rooms = [r[1:] for r in site.rooms if r[0] == title]
         xs, zs = [r[1] for r in rooms], [r[3] for r in rooms]
-        x0, x1, z0, z1 = min(xs) - 44, max(xs) + 44, min(zs) - 44, max(zs) + 44
-        k = Walk(w, x0, z0, x1, z1)
-        own = site.own[x0 - w.ox : x1 - w.ox + 1, z0 - w.oz : z1 - w.oz + 1]
+        for edge in edges:  # крепость далеко от проезжей части, тогда смотрим шире
+            x0, x1 = max(min(xs) - edge, w.ox + 1), min(max(xs) + edge, w.ox + site.own.shape[0] - 2)
+            z0, z1 = max(min(zs) - edge, w.oz + 1), min(max(zs) + edge, w.oz + site.own.shape[1] - 2)
+            cut = (slice(x0 - w.ox, x1 - w.ox + 1), slice(z0 - w.oz, z1 - w.oz + 1))
+            k = Walk(w, x0, z0, x1, z1)
+            own = site.own[cut]
+            lev = np.round((site.level[cut] - MIN_Y - 1) * 2).astype(int)
+            seeds = [(int(a), int(lev[a, c]), int(c)) for a, c in np.argwhere(site.road[cut] & ~own)]  # идём от проезжей части
+            seen = k.reach(seeds)
+            lost_rooms = []
+            for name, x, y, z in rooms:
+                a, h, c = k.key(x, y, z)
+                if not seen[max(a - 1, 0) : a + 2, h - 1 : h + 3, max(c - 1, 0) : c + 2].any():
+                    lost_rooms.append(f"{title}: не дойти до «{name}» ({x}, {y}, {z}), там {site.name(x, y - 1, z)} / {site.name(x, y, z)}")
+            if not lost_rooms:
+                break
+        errors += lost_rooms
         near = np.zeros_like(own)  # соседнее своё здание в этот отчёт не берём
-        near[20:-20, 20:-20] = True
-        lev = np.round((site.level[x0 - w.ox : x1 - w.ox + 1, z0 - w.oz : z1 - w.oz + 1] - MIN_Y - 1) * 2).astype(int)
-        road = site.road[x0 - w.ox : x1 - w.ox + 1, z0 - w.oz : z1 - w.oz + 1] & ~own
-        seeds = [(int(a), int(lev[a, c]), int(c)) for a, c in np.argwhere(road)]  # идём от проезжей части
-        seen = k.reach(seeds)
+        near[max(min(xs) - 24 - x0, 0) : max(xs) + 25 - x0, max(min(zs) - 24 - z0, 0) : max(zs) + 25 - z0] = True
         lit = k.light()
         roofed = np.cumsum(k.solid[:, ::-1], axis=1)[:, ::-1] > 0
-        for name, x, y, z in rooms:
-            a, h, c = k.key(x, y, z)
-            if not seen[max(a - 1, 0) : a + 2, h - 1 : h + 3, max(c - 1, 0) : c + 2].any():
-                errors.append(f"{title}: не дойти до «{name}» ({x}, {y}, {z}), там {site.name(x, y - 1, z)} / {site.name(x, y, z)}")
         sky = ~roofed[:, ::2] & (k.sub == w.air)  # под навесом и карнизом светло от неба
         for _ in range(4):
             q = np.pad(sky, ((1, 1), (0, 0), (1, 1)))
@@ -160,6 +166,13 @@ def check(site):
         levels = {}
         for p, q, r in zip(a2, h2, c2):
             levels.setdefault(int(q // 2 + MIN_Y + 1), []).append((int(x0 + p), int(z0 + r)))
+        solid = np.cumsum(k.sub != w.air, axis=1) > 0
+        gap = np.pad(~solid, ((1, 1), (0, 0), (1, 1)))  # пустота до самого дна мира рядом с тем местом, где стоит игрок
+        side = gap[2:, :, 1:-1] | gap[:-2, :, 1:-1] | gap[1:-1, :, 2:] | gap[1:-1, :, :-2]
+        a3, h3, c3 = np.nonzero(seen & (own & near)[:, None, :])
+        hole = side[a3, h3 // 2, c3]
+        if hole.any():
+            errors.append(f"{title}: рядом дыра в пустоту, мест {hole.sum()}, например {[(int(x0 + a), int(h // 2 + MIN_Y + 1), int(z0 + c)) for a, h, c in list(zip(a3[hole], h3[hole], c3[hole]))[:: max(1, hole.sum() // 4)][:5]]}")
         big = {y: (len(p), p[0]) for y, p in sorted(levels.items()) if len(p) >= 9}
         if big:
             print("  недоступные места под крышей, y: (сколько, пример):", big)

@@ -10,6 +10,7 @@ import numpy as np
 
 MIN_Y = -64
 HEIGHT = 384
+KNOWN = set((Path(__file__).parent / "blocks.txt").read_text().split("\n")[1:])
 
 
 def read_nbt(buf, pos=0):
@@ -183,6 +184,8 @@ class World:
 
     def block(self, name, **states):
         """id блока, если надо, добавляет его в общую палитру."""
+        if name not in KNOWN:
+            raise ValueError(f"в Bedrock нет блока {name}")
         states = {k.replace("__", ":"): v for k, v in states.items()}
         same = [i for i, n in enumerate(self.names) if n == name and self.states[i] == states]
         if same:

@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 from bedrock import MIN_Y, World  # noqa: E402
 
 COLORS = [  # первое совпадение по имени
+    ("red_sandstone|cut_red", (186, 99, 29)), ("sandstone", (218, 206, 160)), ("end_brick", (218, 224, 162)), ("lapis", (30, 67, 140)), ("bone_block", (229, 225, 207)),
+    ("weathered.*copper", (108, 153, 110)), ("exposed.*copper", (161, 125, 103)), ("mossy", (115, 122, 98)),
     ("redstone_lamp|glowstone", (255, 214, 140)), ("oxidized", (82, 162, 132)), ("light_blue_terracotta", (113, 108, 137)),
     ("light_gray_terracotta", (135, 107, 98)), ("blue_terracotta", (74, 60, 91)), ("green_terracotta", (76, 83, 42)), ("orange_terracotta", (162, 84, 38)),
     ("lectern", (170, 135, 80)), ("banner", (120, 60, 40)),

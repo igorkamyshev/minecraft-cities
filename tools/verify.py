@@ -7,8 +7,6 @@
 uv run tools/verify.py belgrade-pilot                 готовый мир
 uv run tools/verify.py belgrade-pilot arnis.mcworld   мир сразу после Arnis, для сравнения
 """
-import json
-import math
 import re
 import sys
 from collections import Counter

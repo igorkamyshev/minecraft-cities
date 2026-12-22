@@ -14,7 +14,7 @@ R = 6_371_000.0
 
 def read_env(area):
     text = (ROOT / f"areas/{area}.env").read_text()
-    return {k: v.strip('"') for k, v in re.findall(r"^(\w+)=(.+)$", text, re.M)}
+    return {k: v.strip('"') for k, v in re.findall(r'^(\w+)=("[^"]*"|.+)$', text, re.M)}
 
 
 def _rot(x, z, cx, cz, deg):

@@ -7,7 +7,6 @@ import re
 
 import numpy as np
 
-from bedrock import MIN_Y
 
 MAX_STEP = 4  # половинки: перепад до двух блоков сглаживаем
 ROUNDS = 40

@@ -20,8 +20,22 @@ WEIRDO = {"e": 0, "w": 1, "s": 2, "n": 3}  # ступени и люки
 FACING = {"n": 2, "s": 3, "w": 4, "e": 5}  # таблички, баннеры, изразцы
 CARDINAL = {"n": "north", "s": "south", "w": "west", "e": "east"}
 LEGACY = {"s": 0, "w": 1, "n": 2, "e": 3}  # кровати
-FULL = re.compile(r"(quartz|stem|stone|bricks|concrete|calcite|terracotta|diorite|andesite|granite|planks|_log|blackstone|gold_block)$")
+FULL = re.compile(r"(quartz|stem|stone|bricks|concrete|calcite|terracotta|diorite|andesite|granite|planks|_log|blackstone|gold_block|hardened_clay)$")
 COLORS = dict(black=0, red=1, green=2, brown=3, blue=4, purple=5, cyan=6, light_gray=7, gray=8, pink=9, lime=10, yellow=11, light_blue=12, magenta=13, orange=14, white=15)
+
+
+def wrap(text, width=15, lines=4):
+    """Переносит надпись так, чтобы строка помещалась на табличку."""
+    out = []
+    for word in text.replace("\n", " ").split():
+        while len(word) > width:
+            out.append(word[: width - 1] + "-")
+            word = word[width - 1 :]
+        if out and len(out[-1]) + 1 + len(word) <= width and not out[-1].endswith("-"):
+            out[-1] += " " + word
+        else:
+            out.append(word)
+    return "\n".join(out[:lines])
 
 
 def defaults(name):
@@ -86,6 +100,17 @@ class Site:
     def air(self, *box):
         self.box(*box, "air")
 
+    def mix(self, x0, y0, z0, x1, y1, z1, names):
+        """Кладка вперемешку: блоки из списка names, повтор в списке увеличивает долю. Узор всегда один и тот же."""
+        (x0, x1), (y0, y1), (z0, z1) = sorted((x0, x1)), sorted((y0, y1)), sorted((z0, z1))
+        a, b, c = np.meshgrid(np.arange(x0, x1 + 1), np.arange(y0, y1 + 1), np.arange(z0, z1 + 1), indexing="ij")
+        h = (a * 374761393 + b * 668265263 + c * 1440662683) & 0xFFFFFFFF
+        h = ((h ^ (h >> 13)) * 1274126177) & 0xFFFFFFFF
+        i, j, k = self.w.at(x0, y0, z0)
+        ids = np.array([self.id(n) for n in names])
+        self.w.blocks[i : i + a.shape[0], j : j + a.shape[1], k : k + a.shape[2]] = ids[(h >> 15) % len(ids)]
+        self.own[i : i + a.shape[0], k : k + a.shape[2]] = True
+
     def name(self, x, y, z):
         return self.w.names[self.w.blocks[self.w.at(x, y, z)]]
 
@@ -126,13 +151,23 @@ class Site:
         sub[self.w.ids(lambda n: n.endswith("_leaves"))[sub] & ~near] = self.w.air
 
     def ground(self, x0, z0, x1, z1, feet, name, under="stone"):
-        """Ровная площадка: игрок стоит на высоте feet."""
+        """Ровная площадка: игрок стоит на высоте feet, она бывает и с половинкой."""
+        y = math.ceil(feet) - 1  # верхний блок
         for x in range(min(x0, x1), max(x0, x1) + 1):
             for z in range(min(z0, z1), max(z0, z1) + 1):
-                self.box(x, min(math.floor(self.feet(x, z)), feet) - 3, z, x, feet - 2, z, under)
-                self.put(x, feet - 1, z, name)
-                self.air(x, feet, z, x, feet + 3, z)
+                self.box(x, min(math.floor(self.feet(x, z)), y) - 3, z, x, y - 1, z, under)
+                self.put(x, y, z, name) if feet == y + 1 else self.slab(x, y, z, name)
+                self.air(x, y + 1, z, x, y + 4, z)
                 self.level[x - self.w.ox, z - self.w.oz] = feet
+
+    def seal(self, x0, z0, x1, z1, y, name="stone"):
+        """Закрывает пустоту под коркой земли от высоты y: без этого в стенке выемки видно дно мира."""
+        i, j, k = self.w.at(x0, y, z0)
+        sub = self.w.blocks[i : i + x1 - x0 + 1, 1:, k : k + z1 - z0 + 1]
+        below = np.cumsum(sub != self.w.air, axis=1) == 0
+        below[:, : j - 1] = False
+        below &= ~below[:, -1:]  # пустые колонки не трогаем
+        sub[below] = self.id(name)
 
     def steps(self, x0, z0, x1, z1, out, y, name, under):
         """Крыльцо: от ряда клеток у двери вниз наружу до земли, верхняя ступень вровень с полом y."""
@@ -192,6 +227,12 @@ class Site:
             self.put(x, y - i, z, "iron_chain")
         self.put(x, y - chain, z, name, hanging=True)
 
+    def hang(self, x, y, z, chain=0, name="lantern"):
+        """Фонарь под потолком над местом (x, y, z), где бы потолок ни был."""
+        while self.name(x, y + 1, z) == "air":
+            y += 1
+        self.lamp(x, y, z, chain, name)
+
     def rug(self, x0, z0, x1, z1, y, edge, fill, mark=None):
         """Ковёр с каймой и узором по центру."""
         cx, cz = (x0 + x1) / 2, (z0 + z1) / 2
@@ -207,6 +248,10 @@ class Site:
         self.w.entities[x, y, z] = (None, write_nbt({"id": kind, "isMovable": True, "x": x, "y": y, "z": z} | data))
 
     def sign(self, x, y, z, face, text, wood="darkoak_wall_sign", color=0xFFFFE9B0):
+        if max(map(len, text.split("\n"))) > 15:
+            text = wrap(text, lines=9)
+        if text.count("\n") > 3:
+            raise ValueError(f"надпись не помещается на табличку: {text!r}")
         self.put(x, y, z, wood, facing_direction=FACING[face])
         c = color - (1 << 32) if color >= 1 << 31 else color
         side = {"FilteredText": "", "HideGlowOutline": False, "IgnoreLighting": True, "PersistFormatting": True, "SignTextColor": c, "Text": text, "TextOwner": ""}

@@ -13,6 +13,7 @@ from shapely.geometry import LineString, Point
 from shapely.ops import unary_union
 
 from bedrock import MIN_Y, write_nbt
+from craft import wrap
 from osm import raster
 from smooth import surface
 
@@ -34,19 +35,6 @@ PAVING = re.compile(r"^(stone_bricks|cracked_stone_bricks|polished_andesite|ande
 def pick(key, options):
     """Постоянный выбор по имени: при пересборке результат тот же."""
     return options[zlib.crc32(str(key).encode()) % len(options)]
-
-
-def wrap(text, width=15, lines=4):
-    out = []
-    for word in text.replace("\n", " ").split():
-        while len(word) > width:
-            out.append(word[: width - 1] + "-")
-            word = word[width - 1 :]
-        if out and len(out[-1]) + 1 + len(word) <= width and not out[-1].endswith("-"):
-            out[-1] += " " + word
-        else:
-            out.append(word)
-    return "\n".join(out[:lines])
 
 
 def street_zones(osm, shape):
