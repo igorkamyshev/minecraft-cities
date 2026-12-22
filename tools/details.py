@@ -10,11 +10,10 @@ import zlib
 
 import numpy as np
 from shapely.geometry import LineString, Point
-from shapely.ops import unary_union
 
 from bedrock import MIN_Y, write_nbt
 from craft import wrap
-from osm import raster
+from osm import cover
 from smooth import surface
 
 OUT = {(0, -1): 2, (0, 1): 3, (-1, 0): 4, (1, 0): 5}  # facing_direction таблички на стене
@@ -64,8 +63,8 @@ def street_zones(osm, shape):
     for r in osm.rels:
         if r.get("tags", {}).get("highway") == "pedestrian" and (a := osm.area(r)):
             walk.append(a)
-    drive = raster(unary_union(drive), shape)
-    return raster(unary_union(walk), shape) & ~drive, drive, raster(unary_union(keep), shape) | drive, raster(unary_union(axes), shape)
+    drive = cover(drive, shape)
+    return cover(walk, shape) & ~drive, drive, cover(keep, shape) | drive, cover(axes, shape)
 
 
 def pave(w, walk, outdoors):
@@ -84,15 +83,13 @@ def pave(w, walk, outdoors):
 
 
 class Details:
-    def __init__(self, w, osm, N, D, buildings, keep, drive, axes, own, replaced):
+    def __init__(self, w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates):
         self.w, self.osm, self.N, self.D, self.keep, self.drive, self.axes = w, osm, N, D, keep, drive, axes
         self.shape = N.shape
-        self.label = np.zeros(self.shape, np.int32)
-        self.buildings, self.own, self.replaced = buildings, own, replaced
-        for n, (_, a) in enumerate(buildings, 1):
-            self.label[raster(a.buffer(0.6), self.shape)] = n
+        self.label = label
+        self.buildings, self.own, self.replaced, self.shops = buildings, own, replaced, shops
         self.top, _ = surface(w)
-        self.used = own.copy()
+        self.used = own | gates
         self.block_doors()
         self.signs = set()
         self.solid = w.ids(lambda n: not NOT_WALL.search(n))
@@ -109,6 +106,10 @@ class Details:
         # на своих зданиях вывески уже есть
         self.front = self.front[~own[self.front[:, 0], self.front[:, 1]]]
         self.front = self.front[[buildings[n - 1][0]["id"] not in replaced for n in self.front[:, 4]]]
+        self.by_house, self.by_tile = {}, {}
+        for i, (x, z, _, _, n) in enumerate(self.front.tolist()):
+            self.by_house.setdefault(n, []).append(i)
+            self.by_tile.setdefault((x // 32, z // 32), []).append(i)
 
     def block_doors(self):
         """Перед входами ничего не ставим: два блока вокруг каждой двери у земли."""
@@ -133,6 +134,7 @@ class Details:
 
     def put(self, x, y, z, name, **states):
         self.w.blocks[x, y, z] = self.b(name, **states)
+        self.w.entities.pop((x + self.w.ox, y + MIN_Y, z + self.w.oz), None)  # табличка, которая тут была
 
     def floor(self, x, z):
         """Индекс первого свободного блока над землёй."""
@@ -176,9 +178,12 @@ class Details:
         self.signs.add((x, z))
 
     def near_front(self, px, pz, reach, label=None):
-        f = self.front
         if label:
-            f = f[f[:, 4] == label]
+            near = self.by_house.get(label, [])
+        else:
+            a, b, c, d = (int(v) // 32 for v in (px - reach - 1, px + reach + 1, pz - reach - 1, pz + reach + 1))
+            near = sorted(i for x in range(a, b + 1) for z in range(c, d + 1) for i in self.by_tile.get((x, z), ()))
+        f = self.front[near] if near else self.front[:0]
         d = np.hypot(f[:, 0] + 0.5 - px, f[:, 1] + 0.5 - pz)
         order = np.argsort(d, kind="stable")
         return f[order[d[order] <= reach]]
@@ -203,10 +208,13 @@ class Details:
     def places(self):
         """Заведения с именем: точки и дома."""
         out = []
+        done = {key for key, *_ in self.shops}  # у этих витрина уже есть
         for i, t in self.osm.point_tags:
-            out.append((self.osm.nodes[i], t, None))
+            if i not in done:
+                out.append((self.osm.nodes[i], t, None))
         for n, (e, a) in enumerate(self.buildings, 1):
-            out.append(((a.centroid.x, a.centroid.y), e["tags"], n))
+            if ("дом", n) not in done:
+                out.append(((a.centroid.x, a.centroid.y), e["tags"], n))
         keys = ("shop", "amenity", "tourism", "office", "craft", "leisure", "historic")
         skip = {"information", "artwork", "bench", "memorial", "monument", "archaeological_site", "cannon", "tank", "vehicle", "technical_monument"}
         for p, t, n in out:
@@ -216,6 +224,11 @@ class Details:
                 yield p, t, kind, n
 
     def shop_signs(self):
+        for _, _, x, z, *_ in self.shops:
+            self.signs.add((x, z))
+        for _, _, x, z, dx, dz, t in self.shops:
+            if (t.get("amenity") in FOOD or t.get("shop") in FOOD) and t.get("outdoor_seating") != "no":
+                self.terrace(x, z, dx, dz, t.get("name", "кафе"), 5 if t.get("outdoor_seating") == "yes" else 3)
         seen = set()
         style = {"museum": ("darkoak_wall_sign", 0xFFFFD75E), "theatre": ("crimson_wall_sign", 0xFFFFD75E), "gallery": ("darkoak_wall_sign", 0xFFFFFFFF),
                  "bank": ("warped_wall_sign", 0xFFFFFFFF), "pharmacy": ("bamboo_wall_sign", 0xFF1E8C2F), "hotel": ("mangrove_wall_sign", 0xFFFFE9B0)}
@@ -594,9 +607,9 @@ class Details:
                 self.add("гидранты")
 
 
-def details(w, osm, N, D, road, buildings, keep, drive, axes, own, replaced):
-    """own: клетки своих зданий, replaced: id домов OSM, которые они заменили."""
-    d = Details(w, osm, N, D, buildings, keep, drive, axes, own, replaced)
+def details(w, osm, N, D, road, buildings, label, keep, drive, axes, own, replaced, shops, gates):
+    """own: клетки своих зданий, replaced: id домов OSM, которые они заменили, shops: витрины типовых домов, gates: места перед дверями."""
+    d = Details(w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates)
     d.figures()
     d.objects()
     d.seating_areas()

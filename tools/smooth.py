@@ -132,3 +132,19 @@ def smooth(w, outdoors):
     after = jumps(N, D)
     print(f"перепады: мощёных блоков {D.sum()}, изменено {len(changed)}; пар соседей с прыжком было {before[1]}, стало {after[1]} (из {before[0]})")
     return N, D, D & (group == 1)
+
+
+def seal(w):
+    """Корка земли у Arnis в 3 блока. На крутом склоне сбоку видна пустота под ней: доращиваем корку вниз до соседей."""
+    X, _, Z = w.blocks.shape
+    low = np.zeros((X, Z), np.int32)  # нижний блок столбца, не считая бедрока; 0 если столбец пустой
+    for x in range(0, X, 128):
+        some = w.blocks[x : x + 128, 1:] != w.air
+        low[x : x + 128] = np.where(some.any(1), some.argmax(1) + 1, 0)
+    p = np.pad(np.where(low > 0, low, 9999), 1, constant_values=9999)
+    need = np.minimum.reduce([p[2:, 1:-1], p[:-2, 1:-1], p[1:-1, 2:], p[1:-1, :-2]])
+    todo = (low > 0) & (need < low)
+    stone = w.block("stone")
+    for x, z in np.argwhere(todo):
+        w.blocks[x, need[x, z] : low[x, z], z] = stone
+    print(f"склоны: закрыто столбцов с пустотой сбоку {int(todo.sum())}")

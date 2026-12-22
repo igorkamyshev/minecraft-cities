@@ -10,6 +10,7 @@ import numpy as np
 
 MIN_Y = -64
 HEIGHT = 384
+SPARE = 2  # сколько пустых подчанков оставить над самым высоким домом
 KNOWN = set((Path(__file__).parent / "blocks.txt").read_text().split("\n")[1:])
 
 
@@ -131,6 +132,8 @@ class World:
         chunks = [struct.unpack_from("<ii", k) for k in records if len(k) == 9 and k[8] == 43]
         self.cx0, self.cz0 = min(c[0] for c in chunks), min(c[1] for c in chunks)
         nx, nz = max(c[0] for c in chunks) - self.cx0 + 1, max(c[1] for c in chunks) - self.cz0 + 1
+        # по высоте держим только занятые подчанки и запас сверху: полный столб большого города не влезает в память
+        self.height = min(16 * (max(struct.unpack_from("<b", k, 9)[0] for k in records if len(k) == 10 and k[8] == 47) + 1 + SPARE) - MIN_Y, HEIGHT)
         self.ox, self.oz = self.cx0 * 16, self.cz0 * 16
         some = next(v for k, v in records.items() if len(k) == 10 and k[8] == 47)
         palette = _layer(some, 3)[1]
@@ -138,7 +141,7 @@ class World:
         for p in palette:
             self._id(p)
         self.air = self.block("air")
-        self.blocks = np.full((nx * 16, HEIGHT, nz * 16), self.air, np.uint16)
+        self.blocks = np.full((nx * 16, self.height, nz * 16), self.air, np.uint16)
         self.entities = {}  # (x, y, z) в координатах мира -> (id блока при чтении, сырой NBT)
         self._crc, self._water, self.data3d = {}, {}, {}
         for key, val in records.items():
@@ -195,6 +198,11 @@ class World:
     def at(self, x, y, z):
         return x - self.ox, y - MIN_Y, z - self.oz
 
+    def drop(self, x0, z0, x1, z1):
+        """Забывает блоки с данными в прямоугольнике."""
+        for p in [p for p in self.entities if x0 <= p[0] <= x1 and z0 <= p[2] <= z1]:
+            del self.entities[p]
+
     def ids(self, pred):
         """Булева таблица по id блока для условия на имя."""
         return np.array([pred(n) for n in self.names])
@@ -202,7 +210,7 @@ class World:
     def top(self, table):
         """Y верхнего блока, для которого table истинна (или -999)."""
         m = table[self.blocks]
-        t = HEIGHT - 1 - np.argmax(m[:, ::-1, :], axis=1)
+        t = self.height - 1 - np.argmax(m[:, ::-1, :], axis=1)
         return np.where(m.any(axis=1), t + MIN_Y, -999)
 
     def save(self, path):
@@ -213,7 +221,7 @@ class World:
             for cz in range(self.cz0, self.cz0 + nz // 16):
                 if (cx, cz) not in self.data3d:
                     continue
-                for cy in range(MIN_Y // 16, (MIN_Y + HEIGHT) // 16):
+                for cy in range(MIN_Y // 16, (MIN_Y + self.height) // 16):
                     cube = self._view(cx, cy, cz).transpose(0, 2, 1).reshape(-1)
                     crc = self._crc.get((cx, cy, cz))
                     if crc is None and (cube == self.air).all() or crc == zlib.crc32(cube.tobytes()):
@@ -237,7 +245,7 @@ class World:
             put[key] = b"".join(per_chunk.get((cx, cz), []))
             x, z = (cx - self.cx0) * 16, (cz - self.cz0) * 16
             solid = self.blocks[x : x + 16, :, z : z + 16] != self.air
-            h = np.where(solid.any(axis=1), HEIGHT + MIN_Y - np.argmax(solid[:, ::-1, :], axis=1), 0)
+            h = np.where(solid.any(axis=1), self.height + MIN_Y - np.argmax(solid[:, ::-1, :], axis=1), 0)
             put[struct.pack("<iiB", cx, cz, 43)] = h.T.astype("<i2").tobytes() + self.data3d[cx, cz][512:]
         db = leveldb.LevelDB(str(self.root / "db"))
         empty = [k for k, v in put.items() if not v]
@@ -253,3 +261,23 @@ class World:
                 if f.is_file() and f.name not in ("LOCK", "LOG", "LOG.old"):
                     z.write(f, f"db/{f.name}")
         return len(put)
+
+
+class Shifted:
+    """Тот же мир в других координатах: здание, написанное для одной области, встаёт на своё место в другой."""
+
+    def __init__(self, w, dx, dy, dz):
+        self.real, self.by = w, (dx, dy, dz)
+        self.ox, self.oz = w.ox - dx, w.oz - dz
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def world(self, x, y, z):
+        return x + self.by[0], y + self.by[1], z + self.by[2]
+
+    def at(self, x, y, z):
+        return self.real.at(*self.world(x, y, z))
+
+    def drop(self, x0, z0, x1, z1):
+        self.real.drop(x0 + self.by[0], z0 + self.by[2], x1 + self.by[0], z1 + self.by[2])

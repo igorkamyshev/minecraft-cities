@@ -7,19 +7,21 @@
 uv run tools/verify.py belgrade-pilot                 готовый мир
 uv run tools/verify.py belgrade-pilot arnis.mcworld   мир сразу после Arnis, для сравнения
 """
+import multiprocessing
 import re
 import sys
 from collections import Counter
 from pathlib import Path
 
 import numpy as np
+from shapely.affinity import translate
 from shapely.geometry import LineString, Polygon
 from shapely.ops import unary_union
 
 sys.path.insert(0, str(Path(__file__).parent))
 from bedrock import MIN_Y, World  # noqa: E402
 from geo import ROOT, Frame  # noqa: E402
-from osm import Osm, components, raster  # noqa: E402
+from osm import Osm, components, cover, raster  # noqa: E402
 from smooth import surface  # noqa: E402
 
 VEG = re.compile(r"leaves|_log$|_wood$|grass$|fern|flower|azalea|bush|tulip|poppy|dandelion|daisy|bluet|orchid|allium"
@@ -37,73 +39,80 @@ PASS = re.compile(r"^air$|carpet$|_door$|^wooden_door$|light_block|torch|banner|
                   r"|^fern|snow_layer|ladder|tulip|poppy|dandelion|petals|leaf_litter|^web$|vine|candle|hook|item_frame|rail$|frame$")
 
 
+JOB = None  # мир и таблицы блоков для дочерних процессов
+
+
+def walk_house(a):
+    """Какие этажи дома доступны пешком от улицы: список да/нет снизу вверх. None, если стоять негде."""
+    w, shape, ok, ladder, nostand = JOB
+    x0, z0, x1, z1 = (int(v) for v in a.bounds)
+    x0, z0, x1, z1 = max(x0 - 4, 0), max(z0 - 4, 0), min(x1 + 5, shape[0]), min(z1 + 5, shape[1])
+    sub = w.blocks[x0:x1, :, z0:z1]
+    free, lad = ok[sub], ladder[sub]
+    stand = np.zeros_like(free)
+    stand[:, 1:-1] = free[:, 1:-1] & free[:, 2:] & ((~free[:, :-2] & ~nostand[sub[:, :-2]]) | lad[:, 1:-1] | lad[:, :-2])
+    stand[:, :3] = False
+    roofed = np.cumsum(~free[:, ::-1], axis=1)[:, ::-1] > 0
+    here, size = translate(a, -x0, -z0), (x1 - x0, z1 - z0)
+    inner, outer = raster(here.buffer(-1), size), ~raster(here.buffer(1.5), size)
+    inside = stand & roofed & inner[:, None, :]
+    if not inside.any():
+        return None
+    first = np.where(stand.any(axis=1), np.argmax(stand, axis=1), -1)
+    seen = np.zeros_like(stand)
+    stack = [(x, first[x, z], z) for x, z in zip(*np.nonzero(outer & (first > 0)))]
+    for c in stack:
+        seen[c] = True
+    X, Y, Z = stand.shape
+    while stack:
+        x, y, z = stack.pop()
+        nxt = []
+        if lad[x, y, z] or lad[x, y - 1, z]:
+            nxt += [(x, y + 1, z), (x, y - 1, z)]
+        for a2, b2 in ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)):
+            if not (0 <= a2 < X and 0 <= b2 < Z):
+                continue
+            if stand[a2, y, b2]:
+                nxt.append((a2, y, b2))
+                continue
+            if y + 2 < Y and free[x, y + 2, z] and stand[a2, y + 1, b2]:
+                nxt.append((a2, y + 1, b2))
+            if free[a2, y, b2] and free[a2, y + 1, b2]:
+                for d in (1, 2, 3):
+                    if y - d > 0 and stand[a2, y - d, b2]:
+                        nxt.append((a2, y - d, b2))
+                        break
+        for c in nxt:
+            if 0 < c[1] < Y and stand[c] and not seen[c]:
+                seen[c] = True
+                stack.append(c)
+    per = inside.sum(axis=(0, 2))
+    # мебель даёт мелкие «уровни»; порог низкий, потому что перегородки и мебель занимают больше половины дома
+    floors = [y for y in range(Y) if per[y] >= 0.12 * inner.sum()]
+    if not floors:
+        return None
+    got = [(seen & inside)[:, y].sum() >= 0.2 * per[y] for y in floors]
+    return got
+
+
 def walk_check(w, rows, shape):
     """Проходит по домам пешком от улицы: шаг вверх на блок, вниз до трёх, двери открыты, лестницы и стремянки."""
+    global JOB
     ok = w.ids(lambda n: bool(PASS.search(n)) and "iron_door" not in n)
     ladder = w.ids(lambda n: n == "ladder")
     nostand = w.ids(lambda n: bool(re.search(r"fence|_wall$|^wall|iron_bars|_pane$|lava|water", n)))
-    total = ground = multi = upper = every = 0
-    shut = []
-    for e, a, *_ in rows:
-        x0, z0, x1, z1 = (int(v) for v in a.bounds)
-        x0, z0, x1, z1 = max(x0 - 4, 0), max(z0 - 4, 0), min(x1 + 5, shape[0]), min(z1 + 5, shape[1])
-        sub = w.blocks[x0:x1, :150, z0:z1]
-        free, lad = ok[sub], ladder[sub]
-        stand = np.zeros_like(free)
-        stand[:, 1:-1] = free[:, 1:-1] & free[:, 2:] & ((~free[:, :-2] & ~nostand[sub[:, :-2]]) | lad[:, 1:-1] | lad[:, :-2])
-        stand[:, :3] = False
-        roofed = np.cumsum(~free[:, ::-1], axis=1)[:, ::-1] > 0
-        inner = raster(a.buffer(-1), shape)[x0:x1, z0:z1]
-        outer = ~raster(a.buffer(1.5), shape)[x0:x1, z0:z1]
-        inside = stand & roofed & inner[:, None, :]
-        if not inside.any():
-            continue
-        first = np.where(stand.any(axis=1), np.argmax(stand, axis=1), -1)
-        seen = np.zeros_like(stand)
-        stack = [(x, first[x, z], z) for x, z in zip(*np.nonzero(outer & (first > 0)))]
-        for c in stack:
-            seen[c] = True
-        X, Y, Z = stand.shape
-        while stack:
-            x, y, z = stack.pop()
-            nxt = []
-            if lad[x, y, z] or lad[x, y - 1, z]:
-                nxt += [(x, y + 1, z), (x, y - 1, z)]
-            for a2, b2 in ((x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)):
-                if not (0 <= a2 < X and 0 <= b2 < Z):
-                    continue
-                if stand[a2, y, b2]:
-                    nxt.append((a2, y, b2))
-                    continue
-                if y + 2 < Y and free[x, y + 2, z] and stand[a2, y + 1, b2]:
-                    nxt.append((a2, y + 1, b2))
-                if free[a2, y, b2] and free[a2, y + 1, b2]:
-                    for d in (1, 2, 3):
-                        if y - d > 0 and stand[a2, y - d, b2]:
-                            nxt.append((a2, y - d, b2))
-                            break
-            for c in nxt:
-                if 0 < c[1] < Y and stand[c] and not seen[c]:
-                    seen[c] = True
-                    stack.append(c)
-        per = inside.sum(axis=(0, 2))
-        # мебель даёт мелкие «уровни», этажом считаем уровень, где можно стоять на трети площади дома
-        floors = [y for y in range(Y) if per[y] >= 0.33 * inner.sum()]
-        if not floors:
-            continue
-        got = [(seen & inside)[:, y].sum() >= 0.2 * per[y] for y in floors]
-        total += 1
-        ground += got[0]
-        if len(floors) > 1:
-            multi += 1
-            upper += any(got[1:])
-            every += all(got)
-        if not got[0]:
-            shut.append(f"{e['id']} {e['tags'].get('name') or e['tags'].get('addr:housenumber') or ''} x={int(a.centroid.x) + w.ox} z={int(a.centroid.y) + w.oz}")
-    print(f"пешком с улицы: на первый этаж можно войти в {ground} из {total} домов")
-    print(f"домов с несколькими этажами {multi}: на второй этаж или выше пройти можно в {upper}, на все этажи в {every}")
+    JOB = w, shape, ok, ladder, nostand
+    with multiprocessing.get_context("fork").Pool(9) as pool:
+        result = pool.map(walk_house, [r[1] for r in rows], 16)
+    seen = [(r, got) for r, got in zip(rows, result) if got]
+    high = [got for _, got in seen if len(got) > 1]
+    shut = [(e, a) for (e, a, *_), got in seen if not got[0]]
+    full = [(e, a) for (e, a, *_), got in zip(rows, result) if not got and a.area >= 60]
+    print(f"домов от 60 м², где внутри негде стоять: {len(full)}", [(e["id"], int(a.centroid.x) + w.ox, int(a.centroid.y) + w.oz) for e, a in full[:12]])
+    print(f"пешком с улицы: на первый этаж можно войти в {len(seen) - len(shut)} из {len(seen)} домов")
+    print(f"домов с несколькими этажами {len(high)}: на второй этаж или выше пройти можно в {sum(any(g[1:]) for g in high)}, на все этажи в {sum(all(g) for g in high)}")
     if shut:
-        print("  не войти:", "; ".join(shut))
+        print(f"  не войти ({len(shut)}, первые 40):", "; ".join(f"{e['id']} {e['tags'].get('name') or e['tags'].get('addr:housenumber') or ''} x={int(a.centroid.x) + w.ox} z={int(a.centroid.y) + w.oz}" for e, a in shut[:40]))
 
 
 def walls(osm, buildings):
@@ -190,7 +199,7 @@ def main(area, file=None):
     top_any, top_solid, top_water = w.top(~air), w.top(solid), w.top(water)
 
     buildings = [(e, a) for e, a in osm.tagged("building") if e["tags"]["building"] not in ("no", "roof")]
-    bmask = raster(unary_union([a for _, a in buildings]), shape)
+    bmask = cover([a for _, a in buildings], shape)
     river_poly = unary_union([a for e, a in osm.tagged("natural") if e["tags"]["natural"] == "water"])
     river_osm = raster(river_poly, shape)
     river_mc = top_water > top_solid
@@ -278,14 +287,19 @@ def main(area, file=None):
     has_door = door[B].any(axis=1)
     rows = []
     for e, a in buildings:
-        m = raster(a, shape)
-        if m.sum() < 12 or not inner.contains(a):
+        if not inner.contains(a):
             continue
-        ring = raster(a.buffer(4).difference(a.buffer(1)), shape) & ~bmask & ~river_mc
-        base = np.median(top_solid[ring]) if ring.any() else np.median(top_solid[m])
-        wall = np.percentile(top_solid[m], 50) - base
-        near = raster(a.buffer(1.5), shape)
-        rows.append((e, a, m.sum(), float(wall), float(top_solid[m].max() - base), bool(has_door[near].any())))
+        x0, z0, x1, z1 = (int(v) for v in a.buffer(6).bounds)
+        cut = np.s_[max(x0, 0) : x1, max(z0, 0) : z1]
+        here, tops = translate(a, -max(x0, 0), -max(z0, 0)), top_solid[cut]
+        m = raster(here, tops.shape)
+        if m.sum() < 12:
+            continue
+        ring = raster(here.buffer(4).difference(here.buffer(1)), tops.shape) & ~bmask[cut] & ~river_mc[cut]
+        base = np.median(tops[ring]) if ring.any() else np.median(tops[m])
+        wall = np.percentile(tops[m], 50) - base
+        near = raster(here.buffer(1.5), tops.shape)
+        rows.append((e, a, m.sum(), float(wall), float(tops[m].max() - base), bool(has_door[cut][near].any())))
     print(f"целиком внутри области: {len(rows)}, без двери: {sum(not r[5] for r in rows)}, плоских (выше земли меньше 2 блоков): {sum(r[3] < 2 for r in rows)}")
     by = {}
     for e, a, n, h, hm, dr in rows:

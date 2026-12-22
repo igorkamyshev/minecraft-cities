@@ -67,6 +67,19 @@ def raster(geom, shape):
     return out
 
 
+def cover(geoms, shape):
+    """Маска блоков, накрытых хотя бы одной из фигур. По одной фигуре быстрее, чем их общее объединение."""
+    out = np.zeros(shape, bool)
+    for g in geoms:
+        x0, z0, x1, z1 = (int(math.floor(v)) for v in g.bounds)
+        x0, z0, x1, z1 = max(x0, 0), max(z0, 0), min(x1 + 1, shape[0] - 1), min(z1 + 1, shape[1] - 1)
+        if x0 <= x1 and z0 <= z1:
+            shapely.prepare(g)
+            gx, gz = np.meshgrid(np.arange(x0, x1 + 1) + 0.5, np.arange(z0, z1 + 1) + 0.5, indexing="ij")
+            out[x0 : x1 + 1, z0 : z1 + 1] |= shapely.contains_xy(g, gx, gz)
+    return out
+
+
 def components(mask):
     """Связные области маски (4-связность): массив меток и размеры."""
     label = np.zeros(mask.shape, np.int32)

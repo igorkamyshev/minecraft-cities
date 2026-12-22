@@ -10,7 +10,7 @@ import re
 
 import numpy as np
 
-from bedrock import MIN_Y, write_nbt
+from bedrock import MIN_Y, Shifted, write_nbt
 from geo import ROOT
 
 STEP = {"e": (1, 0), "w": (-1, 0), "s": (0, 1), "n": (0, -1)}
@@ -68,15 +68,22 @@ def defaults(name):
 class Site:
     """Мир, в котором строим. Все координаты как в игре, y это номер блока."""
 
-    def __init__(self, w, osm, N, D, road):
-        self.w, self.osm, self.road = w, osm, road
+    def __init__(self, w, osm, N, D, road, shift=(0, 0, 0)):
+        self.w, self.osm, self.road, self.shift = Shifted(w, *shift), osm, road, shift
         self.cache = {}
         self.own = np.zeros(N.shape, bool)
         self.rooms = []
         self.title = ""
         base = np.argmax(w.blocks[:, 1:, :] != w.air, axis=1) + 1
         # высота, на которой стоит игрок: у мощёных блоков после сглаживания, у прочих по корке в 3 блока
-        self.level = np.where(D, N / 2 - 63, base + 3 + MIN_Y)
+        self.level = np.where(D, N / 2 - 63, base + 3 + MIN_Y) - shift[1]
+
+    def settle(self):
+        """Все здания построены: дальше координаты мировые, без сдвига."""
+        dx, dy, dz = self.shift
+        self.rooms = [(t, n, x + dx, y + dy, z + dz) for t, n, x, y, z in self.rooms]
+        self.level = self.level + dy
+        self.w = self.w.real
 
     # --- блоки
 
@@ -137,7 +144,7 @@ class Site:
         for x in range(x0, x1 + 1):
             for z in range(z0, z1 + 1):
                 self.air(x, math.ceil(self.feet(x, z)), z, x, 200, z)
-        self.w.entities = {p: e for p, e in self.w.entities.items() if not (x0 <= p[0] <= x1 and z0 <= p[2] <= z1)}
+        self.w.drop(x0, z0, x1, z1)
         i, _, k = self.w.at(x0 - 6, 0, z0 - 6)
         i, k = max(i, 0), max(k, 0)
         sub = self.w.blocks[i : i + x1 - x0 + 13, :, k : k + z1 - z0 + 13]  # кроны без ствола
@@ -245,6 +252,7 @@ class Site:
                 self.put(x, y, z, f"{edge if rim else mark if spot else fill}_carpet")
 
     def _entity(self, x, y, z, kind, **data):
+        x, y, z = self.w.world(x, y, z)
         self.w.entities[x, y, z] = (None, write_nbt({"id": kind, "isMovable": True, "x": x, "y": y, "z": z} | data))
 
     def sign(self, x, y, z, face, text, wood="darkoak_wall_sign", color=0xFFFFE9B0):
@@ -355,9 +363,9 @@ def load(names):
     return out
 
 
-def build(w, osm, N, D, road, names):
+def build(w, osm, N, D, road, names, shift="0 0 0"):
     """Ставит все здания области. Возвращает Site и id домов OSM, которые заменены."""
-    s = Site(w, osm, N, D, road)
+    s = Site(w, osm, N, D, road, tuple(map(int, shift.split())))
     ids = set()
     for mod in load(names):
         s.title = mod.TITLE
@@ -365,4 +373,5 @@ def build(w, osm, N, D, road, names):
         ids |= set(mod.OSM)
         print(f"построено: {mod.TITLE}")
     s.join_walls()
+    s.settle()
     return s, ids
