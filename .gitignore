@@ -1,0 +1,11 @@
+# Скачанные данные и кэш Arnis
+/cache/
+# Готовые миры, превью, логи
+/out/
+*.mcworld
+# Бинарник Arnis (140 МБ), берётся из релиза: scripts/check-arnis.sh
+/bin/
+# Python
+.venv/
+__pycache__/
+.DS_Store
