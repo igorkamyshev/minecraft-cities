@@ -4,7 +4,7 @@
 # ///
 """Изометрический вид куска мира в PNG, чтобы смотреть на здания без игры.
 
-uv run tools/render.py out/pilot/irkutsk-pilot.mcworld x0 z0 x1 z1 out/pilot/view.png
+uv run tools/render.py out/belgrade-pilot/belgrade-pilot.mcworld x0 z0 x1 z1 out/belgrade-pilot/view.png
 Смотрим с юго-востока. Цвета приблизительные: это не текстуры игры.
 """
 import json

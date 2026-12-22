@@ -4,7 +4,7 @@
 # ///
 """Сверяет собранный мир с исходными данными OSM.
 
-uv run tools/verify.py pilot
+uv run tools/verify.py belgrade-pilot
 """
 import json
 import math
@@ -26,8 +26,9 @@ VEG = re.compile(r"leaves|_log$|_wood$|grass$|fern|flower|azalea|bush|tulip|popp
                  r"|vine|mushroom$|sapling|snow_layer|petals|cornflower|lilac|peony|leaf_litter|carpet$|rose|web|light_block")
 NOT_GROUND = re.compile(r"air$|water|seagrass|kelp|sea_pickle|lantern|fence|wall$|bars|chain|_pane|torch|banner|button"
                         r"|pressure|rail|door|end_rod|campfire|candle|lever|sign|hook|pot$|skull|head$")
-CARRIAGEWAY = re.compile(r"^(gray_concrete_powder|cyan_terracotta|white_concrete|yellow_concrete)$")
-FOOTWAY = re.compile(CARRIAGEWAY.pattern + r"|^(smooth_stone|polished_andesite|stone_bricks|stone|gravel|andesite|light_gray_concrete)$|stairs$")
+CARRIAGEWAY = re.compile(r"^(gray_concrete_powder|cyan_terracotta|white_concrete|yellow_concrete|cobblestone)$")
+FOOTWAY = re.compile(CARRIAGEWAY.pattern + r"|^(smooth_stone|polished_andesite|stone_bricks|stone|gravel|andesite|light_gray_concrete"
+                     r"|red_terracotta|red_concrete|dirt|grass_path|brick_block)$|stairs$")
 ROOFLIKE = re.compile(r"slab$|stairs$")
 WALK = {"footway", "path", "pedestrian", "steps", "cycleway"}
 
@@ -129,7 +130,7 @@ def walk_check(w, rows, shape):
     for e, a, *_ in rows:
         x0, z0, x1, z1 = (int(v) for v in a.bounds)
         x0, z0, x1, z1 = max(x0 - 4, 0), max(z0 - 4, 0), min(x1 + 5, shape[0]), min(z1 + 5, shape[1])
-        sub = w.blocks[x0:x1, :90, z0:z1]
+        sub = w.blocks[x0:x1, :150, z0:z1]
         free, lad = ok[sub], ladder[sub]
         stand = np.zeros_like(free)
         stand[:, 1:-1] = free[:, 1:-1] & free[:, 2:] & ((~free[:, :-2] & ~nostand[sub[:, :-2]]) | lad[:, 1:-1] | lad[:, :-2])
@@ -317,7 +318,7 @@ def main(area):
     print("\n== Ориентиры")
     for e, a in list(osm.tagged("name")) + []:
         nm = e["tags"]["name"]
-        if re.search(r"Спасская церковь|Собор Богоявл|Римско-Кат|Вечный огонь|Часовня памятник|равительств|вер имени Кирова", nm):
+        if re.search(env["LANDMARKS"].strip('"'), nm):
             m = raster(a, shape)
             if not m.any():
                 continue
@@ -329,4 +330,4 @@ def main(area):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1] if len(sys.argv) > 1 else "pilot")
+    main(sys.argv[1] if len(sys.argv) > 1 else "belgrade-pilot")
