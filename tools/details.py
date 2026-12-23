@@ -83,7 +83,8 @@ def pave(w, walk, outdoors):
 
 
 class Details:
-    def __init__(self, w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates):
+    def __init__(self, w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates, core=None):
+        self.core, self.last = core, None
         self.w, self.osm, self.N, self.D, self.keep, self.drive, self.axes = w, osm, N, D, keep, drive, axes
         self.shape = N.shape
         self.label = label
@@ -103,6 +104,7 @@ class Details:
             xs, zs = np.nonzero((self.label == 0) & (inner > 0) & (self.top > 0))
             self.front.append(np.column_stack([xs, zs, np.full(len(xs), dx), np.full(len(xs), dz), inner[xs, zs]]))
         self.front = np.concatenate(self.front)
+        self.front = self.front[((self.front[:, :2] > 3) & (self.front[:, :2] < np.array(self.shape) - 4)).all(1)]  # у края мира или окна стены может не быть
         # на своих зданиях вывески уже есть
         self.front = self.front[~own[self.front[:, 0], self.front[:, 1]]]
         self.front = self.front[[buildings[n - 1][0]["id"] not in replaced for n in self.front[:, 4]]]
@@ -121,6 +123,9 @@ class Details:
                 self.used[i[near], k[near]] = True
 
     def add(self, what, n=1):
+        """Считает поставленное. Если город делается по окнам, чужое не считаем: место узнаём по последнему блоку."""
+        if self.core and self.last and not (self.core[0] <= self.last[0] + self.w.ox < self.core[2] and self.core[1] <= self.last[1] + self.w.oz < self.core[3]):
+            return
         self.count[what] = self.count.get(what, 0) + n
 
     def b(self, name, **states):
@@ -133,6 +138,7 @@ class Details:
         return i
 
     def put(self, x, y, z, name, **states):
+        self.last = x, z
         self.w.blocks[x, y, z] = self.b(name, **states)
         self.w.entities.pop((x + self.w.ox, y + MIN_Y, z + self.w.oz), None)  # табличка, которая тут была
 
@@ -528,11 +534,13 @@ class Details:
             ln = LineString(line)
             free = {1: 3.0, -1: 3.0}
             for d in np.arange(4, ln.length - 4, 1.0):
+                if d % 56 == 0:  # каждые 56 м ряд начинается заново: иначе в соседних окнах города машины на границе встанут по-разному
+                    free = {1: d + 5, -1: d + 5}
                 p, q = ln.interpolate(d), ln.interpolate(d + 1)
                 tx, tz = q.x - p.x, q.y - p.y
-                if max(abs(tx), abs(tz)) < 0.93 or not (8 < p.x < self.shape[0] - 8 and 8 < p.y < self.shape[1] - 8):
+                if max(abs(tx), abs(tz)) < 0.93 or not (14 < p.x < self.shape[0] - 14 and 14 < p.y < self.shape[1] - 14):
                     continue
-                if (np.hypot(blocked[:, 0] - p.x, blocked[:, 1] - p.y) < blocked[:, 2]).any():
+                if (np.hypot(blocked[:, 0] - p.x, blocked[:, 1] - p.y) < blocked[:, 2] - 0.01).any():  # допуск: ровно на границе соседние окна округлят по-разному
                     continue
                 ux, uz = (1 if tx > 0 else -1, 0) if abs(tx) > abs(tz) else (0, 1 if tz > 0 else -1)
                 cx, cz = int(p.x), int(p.y)
@@ -607,9 +615,9 @@ class Details:
                 self.add("гидранты")
 
 
-def details(w, osm, N, D, road, buildings, label, keep, drive, axes, own, replaced, shops, gates):
-    """own: клетки своих зданий, replaced: id домов OSM, которые они заменили, shops: витрины типовых домов, gates: места перед дверями."""
-    d = Details(w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates)
+def details(w, osm, N, D, road, buildings, label, keep, drive, axes, own, replaced, shops, gates, core=None):
+    """core: x0, z0, x1, z1 окна в блоках мира, только там считаем поставленное. own: клетки своих зданий, replaced: id домов OSM, которые они заменили, shops: витрины типовых домов, gates: места перед дверями."""
+    d = Details(w, osm, N, D, buildings, label, keep, drive, axes, own, replaced, shops, gates, core)
     d.figures()
     d.objects()
     d.seating_areas()

@@ -7,6 +7,7 @@
 uv run tools/render.py <мир> iso x0 z0 x1 z1 вид.png        изометрия с юго-востока
 uv run tools/render.py <мир> eye x z поворот [x z поворот ...] вид.png  глазами игрока: 0 юг, 90 запад, 180 север, 270 восток
 uv run tools/render.py <мир> map вид.png                     вид сверху в осях мира
+<мир> это .mcworld или папка распакованного мира. Из папки читается только нужное место, так можно смотреть и целый город.
 Цвета и формы приблизительные: это не текстуры игры.
 """
 import re
@@ -31,6 +32,7 @@ COLORS = [  # первое совпадение по имени
     ("white|quartz|calcite|iron_block", (228, 228, 224)), ("light_blue", (60, 160, 200)), ("yellow", (240, 190, 40)),
     ("cyan", (21, 119, 136)), ("orange", (224, 97, 1)), ("red_nether|nether_brick", (70, 12, 16)), ("lime", (94, 169, 24)),
     ("dark_prismarine|warped", (52, 92, 76)), ("green", (73, 91, 36)), ("black|coal", (30, 28, 34)), ("blue", (45, 47, 143)),
+    ("beetroot$|carrots$|potatoes$", (104, 142, 54)), ("wheat$", (196, 178, 84)),
     ("red", (150, 33, 33)), ("leaves|azalea|fern|short_grass|tall_grass|bush|vine", (62, 100, 40)), ("grass_block|moss", (95, 140, 60)),
     ("water|kelp|seagrass", (50, 80, 170)), ("deepslate|basalt|tuff", (78, 78, 82)), ("stone_brick|cobble|andesite|gravel", (128, 128, 126)),
     ("diorite|smooth_stone|stone", (165, 165, 165)), ("mud_brick|granite", (150, 105, 80)), ("brick", (150, 90, 75)),
@@ -146,6 +148,21 @@ def eye(w, x, z, yaw, y=None, size=(720, 405), fov=75, far=150):
     return Image.fromarray(img.reshape(H, W, 3).clip(0, 255).astype(np.uint8))
 
 
+def overview(w, core):
+    """Цвета верхних блоков внутри core (блоки мира), для карты города по кускам."""
+    x0, z0, x1, z1 = core[0] - w.ox, core[1] - w.oz, core[2] - w.ox, core[3] - w.oz
+    out = np.full((core[2] - core[0], core[3] - core[1], 3), 255, np.uint8)
+    top = w.top(w.ids(lambda n: n != "air" and "light_block" not in n))
+    i, k = np.indices(top.shape)
+    pal = np.array([color(n) for n in w.names], float)
+    h = np.where(top < -900, 0, top).astype(float)
+    shade = 1 + np.clip(h - np.roll(h, 1, axis=0) + h - np.roll(h, 1, axis=1), -4, 4) * 0.05
+    img = np.where((top < -900)[..., None], 255, (pal[w.blocks[i, np.clip(top - MIN_Y, 0, None), k]] * shade[..., None]).clip(0, 255)).astype(np.uint8)
+    part = img[max(x0, 0) : max(x1, 0), max(z0, 0) : max(z1, 0)]
+    out[max(-x0, 0) : max(-x0, 0) + part.shape[0], max(-z0, 0) : max(-z0, 0) + part.shape[1]] = part
+    return out
+
+
 def topmap(w):
     vis = w.ids(lambda n: n != "air" and "light_block" not in n)
     top = w.top(vis)
@@ -195,7 +212,13 @@ def iso(w, x0, z0, x1, z1, s=6):
 
 if __name__ == "__main__":
     world, mode, *a = sys.argv[1:]
-    w = World(world)
+    spots = np.array([int(v) for v in a[:-1]]).reshape(-1, 2 if mode == "iso" else 3)[:, :2] if mode != "map" else None
+    if Path(world).is_dir() and mode != "map":
+        far = 0 if mode == "iso" else 160
+        lo, hi = spots.min(0) - far, spots.max(0) + far
+        w = World(world, (int(lo[0]) >> 4, int(lo[1]) >> 4, (int(hi[0]) >> 4) + 1, (int(hi[1]) >> 4) + 1))
+    else:
+        w = World(world)
     if mode == "iso":
         im, out = iso(w, *map(int, a[:4])), a[4]
     elif mode == "eye":  # можно несколько видов сразу: x z поворот x z поворот ... файл

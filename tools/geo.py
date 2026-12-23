@@ -29,6 +29,17 @@ def round_half_away(v):
     return int(math.floor(abs(v) + 0.5)) * (1 if v >= 0 else -1)
 
 
+def cut_south(polygon, lat):
+    """Отрезает от многоугольника всё южнее широты lat."""
+    out = []
+    for p, q in zip(polygon, polygon[1:] + polygon[:1]):
+        if p[0] >= lat:
+            out.append(p)
+        if (p[0] >= lat) != (q[0] >= lat):
+            out.append((lat, round(p[1] + (q[1] - p[1]) * (lat - p[0]) / (q[0] - p[0]), 7)))
+    return out
+
+
 class Frame:
     """Переводит координаты области. x0, z0, x1, z1 это границы мира в блоках."""
 
@@ -44,6 +55,8 @@ class Frame:
             for x, z in ((w, n), (e, n), (e, s), (w, s)):
                 dx, dz = _rot(x, z, 0, 0, -self.angle)
                 self.polygon.append((round(lat0 - dz / ky, 7), round(lon0 + dx / kx, 7)))
+            if "SOUTH" in env:
+                self.polygon = cut_south(self.polygon, float(env["SOUTH"]))
             self.s, self.n = min(p[0] for p in self.polygon), max(p[0] for p in self.polygon)
             self.w, self.e = min(p[1] for p in self.polygon), max(p[1] for p in self.polygon)
         else:

@@ -4,6 +4,7 @@
 Каждый дом считается отдельно и ничего не знает о мире, кроме своего участка, поэтому дома
 собираются параллельно. В мир их вклеивает основной процесс.
 """
+import itertools
 import math
 import multiprocessing
 import random
@@ -207,7 +208,7 @@ class House:
         """Чёрный ход: во двор, куда с улицы иначе не попасть. Коридор до него дописывается в ground."""
         out = []
         home = spot[0].yard
-        for zone in sorted({f.zone for f in fronts if home < f.yard < 50}):
+        for zone in dict.fromkeys(f.zone for f in fronts if home < f.yard < 50):  # по порядку фасадов: номера дворов в соседних окнах города разные
             best = None
             line = {(f.c, f.d) for f in fronts}
             for f in fronts:
@@ -429,7 +430,7 @@ class House:
                     beside = STEP[SIDE[f.d]]
                     inside = sum(plan[q[0] + beside[0] * s, q[1] + beside[1] * s] == r for s in (1, -1))
                     for i, s in enumerate(shops):
-                        options.append((math.dist(s["at"], f.c) + 2 * (2 - inside), i, r, id(f), f, q, level))
+                        options.append((math.dist(s["at"], f.c) + 2 * (2 - inside), i, r, (f.c, f.d), f, q, level))
             done = set()
             for _, i, r, _, f, q, level in sorted(options, key=lambda o: o[:4]):
                 if i not in done and r in free:
@@ -869,6 +870,7 @@ class Scheme:
 
 SOFT = re.compile(r"^air$|carpet$|light_block|short_grass|tall_grass|fern$|tulip|poppy|dandelion|daisy|bluet|allium|cornflower|petals|leaf_litter|bush$|pressure_plate|snow_layer|torch|rail$")
 TREE = re.compile(r"_log$|_wood$|leaves|vine|lantern|fence|lamp|_wall$|chain")
+LOOSE = re.compile(r"leaves|_log$|_wood$|vine|light_block|^web$|lantern$|lamp$")  # деревья и фонари: сами не падают, но и на них ничего не держится
 STREETS = {"primary", "secondary", "tertiary", "residential", "unclassified", "living_street", "pedestrian", "trunk"}
 LANES = {"service", "footway", "steps", "path"}
 DATA = None  # общее для дочерних процессов
@@ -961,21 +963,21 @@ class City:
             floors.append(max(1, round(v)) if v else 0)
         known = [i for i, v in enumerate(floors) if v]
         tree = shapely.STRtree([middle[i] for i in known])
-        self.floors, self.use, self.why = {}, {}, Counter()
+        self.floors, self.use, self.why = {}, {}, {}  # why: почему дом остался от Arnis
         for n, (e, a) in enumerate(self.buildings, 1):
             t, i = e["tags"], n - 1
             size = a.area
             if e["id"] in skip:
-                self.why["свои"] += 1
+                self.why[n] = "свои"
                 continue
             if t["building"] in KEEP or t.get("amenity") in KEEP_AMENITY or t.get("tourism") in KEEP_TOURISM or t.get("historic") in ("castle", "ruins", "fort", "monument", "city_gate"):
-                self.why["особые"] += 1
+                self.why[n] = "особые"
                 continue
             if t.get("location") == "underground" or number(t.get("building:min_level")) or "min_height" in t or size < 42 or size > 7000:
-                self.why["мелкие, огромные и подземные"] += 1
+                self.why[n] = "мелкие, огромные и подземные"
                 continue
             if len(parts.query(a, "contains")) >= 3:
-                self.why["с подробной формой в OSM"] += 1
+                self.why[n] = "с подробной формой в OSM"
                 continue
             levels = floors[i]
             if not levels:
@@ -1078,7 +1080,9 @@ class City:
         e, a = self.buildings[n - 1]
         X, Z = self.shape
         x0, z0, x1, z1 = a.buffer(0.6).bounds
-        x0, z0, x1, z1 = max(int(x0) - PAD, 0), max(int(z0) - PAD, 0), min(int(x1) + PAD + 2, X), min(int(z1) + PAD + 2, Z)
+        x0, z0, x1, z1 = int(x0) - PAD, int(z0) - PAD, int(x1) + PAD + 2, int(z1) + PAD + 2
+        if x0 < 0 or z0 < 0 or x1 > X or z1 > Z:  # у самого края мира или окна: балконам и крыльцу нет места
+            return None
         cut = np.s_[x0:x1, z0:z1]
         lab = self.label[cut]
         own = self.own[cut]
@@ -1148,7 +1152,7 @@ def houses(w, osm, site, label, buildings, skip, road, only=None, workers=10):
     print(f"  {time.time() - began:.0f} с, дома в мире")
     bad = done
     for attempt in range(3):
-        bad = Counter(r[0] for r in sweep(w, city.feet, label, road, places(w, {n: done[n] for n in bad}))[0])
+        bad = Counter(r[0] for r in sweep(w, city.feet, label, road, places(w, {n: done[n] for n in bad}), workers=workers)[0])
         print(f"  {time.time() - began:.0f} с, проход {attempt + 1}: недоступных комнат {sum(bad.values())} в домах {len(bad)}")
         if not bad or attempt == 2:
             break
@@ -1171,7 +1175,7 @@ def houses(w, osm, site, label, buildings, skip, road, only=None, workers=10):
         kinds[r["style"]] += 1
     print(f"типовые дома: перестроено {len(done)} из {len(todo)}, помещений {len(rooms)}, магазинов и кафе {len(shops)}")
     print("  " + ", ".join(f"{k} {v}" for k, v in note.most_common()))
-    print("  стили: " + ", ".join(f"{k} {v}" for k, v in kinds.most_common()) + "; не трогали: " + ", ".join(f"{k} {v}" for k, v in city.why.most_common()))
+    print("  стили: " + ", ".join(f"{k} {v}" for k, v in kinds.most_common()) + "; не трогали: " + ", ".join(f"{k} {v}" for k, v in Counter(city.why.values()).most_common()))
     return rooms, shops, city
 
 
@@ -1220,6 +1224,8 @@ def paste(w, city, done, before=None):
     lone[:, :-1] &= cols[:, 1:] == w.air
     cols[lone] = w.air  # фонари, висевшие на снесённых навесах
     w.blocks[xs, :, zs] = cols
+    if not before:
+        print(f"  от снесённых балконов и карнизов убрано висящих блоков: {drop(w, city, gone)}")
     w.entities = {p: e for p, e in w.entities.items() if not gone[p[0] - w.ox, p[2] - w.oz]}
     index = {None: 0}
     for n, r in done.items():
@@ -1239,6 +1245,36 @@ def paste(w, city, done, before=None):
         for x, y, z, text, color in r["signs"]:
             p = x + x0 + w.ox, y + MIN_Y, z + z0 + w.oz
             w.entities[p] = (None, sign_nbt(*p, text, color))
+
+
+def drop(w, city, gone):
+    """Карнизы и балконы Arnis выступают за стену до трёх блоков. Убирает то, что после сноса висит в воздухе само по себе."""
+    prop = w.ids(lambda n: n != "air" and not LOOSE.search(n))
+    wide = grow(grow(grow(gone))) & (city.label == 0) & ~city.own
+    wide[[0, -1]] = wide[:, [0, -1]] = False
+    X, H, Z = w.blocks.shape
+    xs, zs = np.nonzero(wide)
+    cols = w.blocks[xs, :, zs]
+    i, y = np.nonzero(prop[cols] & (np.arange(H)[None, :] >= city.feet[xs, zs][:, None] + 0.9))  # что стоит на земле, держится за неё
+    x, z = xs[i], zs[i]
+    code = (x.astype(np.int64) * Z + z) * H + y
+    order = np.argsort(code)
+    x, y, z, code = x[order], y[order], z[order], code[order]
+    held, near = np.zeros(len(code), bool), []
+    for a, b, c in itertools.product((-1, 0, 1), repeat=3):
+        t = np.clip(y + b, 0, H - 1)
+        want = ((x + a).astype(np.int64) * Z + z + c) * H + t
+        at = np.minimum(np.searchsorted(code, want), len(code) - 1) if len(code) else want
+        mine = code[at] == want  # сосед тоже под вопросом
+        held |= ~mine & prop[w.blocks[x + a, t, z + c]]
+        near.append(np.where(mine, at, -1))
+    while len(code):  # опора передаётся соседям
+        more = held | np.any([(q >= 0) & held[q] for q in near], axis=0)
+        if (more == held).all():
+            break
+        held = more
+    w.blocks[x[~held], y[~held], z[~held]] = w.air
+    return int((~held).sum())
 
 
 def sign_nbt(x, y, z, text, color):

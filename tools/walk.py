@@ -230,8 +230,9 @@ CITY = None  # мир, высоты, дома, дороги и комнаты д
 def _tile(key, size, margin, full):
     w, feet, label, road, rooms, group = CITY
     X, Z = label.shape
-    x0, z0 = max(key[0] * size - margin, 1), max(key[1] * size - margin, 1)
-    x1, z1 = min((key[0] + 1) * size + margin, X - 2), min((key[1] + 1) * size + margin, Z - 2)
+    tx, tz = key[0] * size - w.ox, key[1] * size - w.oz  # плитки лежат по сетке мира: у соседних окон города они общие
+    x0, z0 = max(tx - margin, 1), max(tz - margin, 1)
+    x1, z1 = min(tx + size + margin, X - 2), min(tz + size + margin, Z - 2)
     k = Walk(w, x0 + w.ox, z0 + w.oz, x1 + w.ox, z1 + w.oz)
     cut = np.s_[x0 : x1 + 1, z0 : z1 + 1]
     lev = np.round((feet[cut] - 1) * 2).astype(int)
@@ -244,7 +245,7 @@ def _tile(key, size, margin, full):
     found = Counter()
     if full:
         core = np.zeros(label[cut].shape, bool)
-        core[key[0] * size - x0 : (key[0] + 1) * size - x0, key[1] * size - z0 : (key[1] + 1) * size - z0] = True
+        core[max(tx - x0, 0) : max(tx + size - x0, 0), max(tz - z0, 0) : max(tz + size - z0, 0)] = True
         near = core & grown(label[cut] > 0)
         sub, air = k.sub, w.air
         thin = np.array([bool(THIN.search(n)) for n in w.names])
@@ -284,18 +285,21 @@ def grown(m):
     return p[1:-1, 1:-1] | p[2:, 1:-1] | p[:-2, 1:-1] | p[1:-1, 2:] | p[1:-1, :-2]
 
 
-def sweep(w, feet, label, road, rooms, full=False, size=256, workers=9):
-    """До каких комнат типовых домов не дойти от проезжей части. rooms: [(дом, название, x, y, z)]."""
+def sweep(w, feet, label, road, rooms, full=False, size=256, workers=9, core=None):
+    """До каких комнат типовых домов не дойти от проезжей части. rooms: [(дом, название, x, y, z)].
+
+    core: x0, z0, x1, z1 в блоках мира. Подробности (full) считаются только там."""
     global CITY
     found, todo = Counter(), range(len(rooms))
     for margin in (48, 170):  # не нашли дорогу рядом, смотрим шире
         group = {}
         for i in todo:
-            group.setdefault(((rooms[i][2] - w.ox) // size, (rooms[i][4] - w.oz) // size), []).append(i)
+            group.setdefault((rooms[i][2] // size, rooms[i][4] // size), []).append(i)
         CITY = w, feet, label, road, rooms, group
         todo = []
-        with multiprocessing.get_context("fork").Pool(workers if margin < 100 else 5) as pool:
-            for lost, seen in pool.starmap(_tile, [(k, size, margin, full and margin < 100) for k in sorted(group, key=lambda k: -len(group[k]))], 1):
+        ours = lambda k: core is None or core[0] <= k[0] * size < core[2] and core[1] <= k[1] * size < core[3]
+        with multiprocessing.get_context("fork").Pool(workers if margin < 100 else max(1, workers // 2 + 1)) as pool:
+            for lost, seen in pool.starmap(_tile, [(k, size, margin, full and margin < 100 and ours(k)) for k in sorted(group, key=lambda k: -len(group[k]))], 1):
                 todo += lost
                 found += seen
         if not todo:

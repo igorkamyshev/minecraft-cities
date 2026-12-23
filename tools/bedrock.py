@@ -1,5 +1,6 @@
 """Чтение и запись мира Minecraft Bedrock (.mcworld): LevelDB, NBT, подчанки."""
 import struct
+import subprocess
 import tempfile
 import zipfile
 import zlib
@@ -116,17 +117,20 @@ def _pack(idx, palette):
 class World:
     """Мир целиком в памяти: blocks[x - ox, y - MIN_Y, z - oz] это индекс в names/states."""
 
-    def __init__(self, mcworld):
+    def __init__(self, source, box=None):
+        """source: файл .mcworld или папка распакованного мира. box: чанки x0, z0, x1, z1 без правого края, тогда читается только это окно."""
         self.tmp = tempfile.TemporaryDirectory()
         self.root = root = Path(self.tmp.name)
-        with zipfile.ZipFile(mcworld) as z:
-            self.files = [i.filename for i in z.infolist() if not i.filename.startswith("db/")]
-            z.extractall(root)
+        if Path(source).is_dir():
+            clone(source, root)
+        else:
+            with zipfile.ZipFile(source) as z:
+                z.extractall(root)
         self.level_name = (root / "levelname.txt").read_text("utf-8")
         self.level = read_nbt((root / "level.dat").read_bytes(), 8)[0]
         self.names, self.states, self.raw, self.lookup = [], [], [], {}
         db = leveldb.LevelDB(str(root / "db"))
-        records = {bytes(k): bytes(v) for k, v in db.iterate()}
+        records = {bytes(k): bytes(v) for k, v in (window(db, *box) if box else db.iterate())}
         db.close()
         self.records = len(records)
         chunks = [struct.unpack_from("<ii", k) for k in records if len(k) == 9 and k[8] == 43]
@@ -213,13 +217,13 @@ class World:
         t = self.height - 1 - np.argmax(m[:, ::-1, :], axis=1)
         return np.where(m.any(axis=1), t + MIN_Y, -999)
 
-    def save(self, path):
-        """Пишет изменённые подчанки, карты высот и блоки с данными. Остальные записи не трогает."""
+    def changes(self, inside=None):
+        """Изменённые подчанки, карты высот и блоки с данными: ключ -> запись, пустая запись значит удалить. inside: какие чанки (cx, cz) смотреть."""
         put, touched = {}, set()
         nx, _, nz = self.blocks.shape
         for cx in range(self.cx0, self.cx0 + nx // 16):
             for cz in range(self.cz0, self.cz0 + nz // 16):
-                if (cx, cz) not in self.data3d:
+                if (cx, cz) not in self.data3d or inside and not inside(cx, cz):
                     continue
                 for cy in range(MIN_Y // 16, (MIN_Y + self.height) // 16):
                     cube = self._view(cx, cy, cz).transpose(0, 2, 1).reshape(-1)
@@ -247,20 +251,46 @@ class World:
             solid = self.blocks[x : x + 16, :, z : z + 16] != self.air
             h = np.where(solid.any(axis=1), self.height + MIN_Y - np.argmax(solid[:, ::-1, :], axis=1), 0)
             put[struct.pack("<iiB", cx, cz, 43)] = h.T.astype("<i2").tobytes() + self.data3d[cx, cz][512:]
+        return put
+
+    def save(self, path):
+        """Пишет изменения поверх записей Arnis и упаковывает мир."""
+        put = self.changes()
         db = leveldb.LevelDB(str(self.root / "db"))
-        empty = [k for k, v in put.items() if not v]
-        db.putBatch({k: v for k, v in put.items() if v})
-        for k in empty:
-            if k in db:
-                db.delete(k)
+        apply(db, put)
         db.close(compact=True)
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            for f in self.files:
-                z.write(self.root / f, f)
-            for f in sorted((self.root / "db").iterdir()):
-                if f.is_file() and f.name not in ("LOCK", "LOG", "LOG.old"):
-                    z.write(f, f"db/{f.name}")
+        pack(self.root, path)
         return len(put)
+
+
+def clone(source, target):
+    """Копия папки. На APFS мгновенная: файлы общие, пока их не меняют."""
+    if subprocess.run(["cp", "-cR", f"{source}/.", str(target)], capture_output=True).returncode:
+        subprocess.run(["cp", "-R", f"{source}/.", str(target)], check=True)
+
+
+def window(db, x0, z0, x1, z1):
+    """Все записи чанков окна."""
+    for cx in range(x0, x1):
+        for cz in range(z0, z1):
+            key = struct.pack("<ii", cx, cz)
+            yield from db.iterate(key, key + b"\xff")
+
+
+def apply(db, put):
+    db.putBatch({k: v for k, v in put.items() if v})
+    for k in [k for k, v in put.items() if not v]:
+        if k in db:
+            db.delete(k)
+
+
+def pack(root, path):
+    """Папка мира -> .mcworld."""
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(root.rglob("*"), key=lambda f: ("db" in f.relative_to(root).parts, f)):  # level.dat первым
+            name = f.relative_to(root).as_posix()
+            if f.is_file() and name not in ("db/LOCK", "db/LOG", "db/LOG.old"):
+                z.write(f, name)
 
 
 class Shifted:

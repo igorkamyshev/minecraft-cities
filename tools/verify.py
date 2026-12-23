@@ -6,6 +6,8 @@
 
 uv run tools/verify.py belgrade-pilot                 готовый мир
 uv run tools/verify.py belgrade-pilot arnis.mcworld   мир сразу после Arnis, для сравнения
+
+Город, собранный по окнам, проверяет tools/city.py: он берёт отсюда counts().
 """
 import multiprocessing
 import re
@@ -95,15 +97,19 @@ def walk_house(a):
     return got
 
 
-def walk_check(w, rows, shape):
+def walk_all(w, homes, shape, workers=9):
     """Проходит по домам пешком от улицы: шаг вверх на блок, вниз до трёх, двери открыты, лестницы и стремянки."""
     global JOB
     ok = w.ids(lambda n: bool(PASS.search(n)) and "iron_door" not in n)
     ladder = w.ids(lambda n: n == "ladder")
     nostand = w.ids(lambda n: bool(re.search(r"fence|_wall$|^wall|iron_bars|_pane$|lava|water", n)))
     JOB = w, shape, ok, ladder, nostand
-    with multiprocessing.get_context("fork").Pool(9) as pool:
-        result = pool.map(walk_house, [r[1] for r in rows], 16)
+    with multiprocessing.get_context("fork").Pool(workers) as pool:
+        return pool.map(walk_house, homes, 16)
+
+
+def walk_check(w, rows, shape):
+    result = walk_all(w, [r[1] for r in rows], shape)
     seen = [(r, got) for r, got in zip(rows, result) if got]
     high = [got for _, got in seen if len(got) > 1]
     shut = [(e, a) for (e, a, *_), got in seen if not got[0]]
@@ -113,6 +119,43 @@ def walk_check(w, rows, shape):
     print(f"домов с несколькими этажами {len(high)}: на второй этаж или выше пройти можно в {sum(any(g[1:]) for g in high)}, на все этажи в {sum(all(g) for g in high)}")
     if shut:
         print(f"  не войти ({len(shut)}, первые 40):", "; ".join(f"{e['id']} {e['tags'].get('name') or e['tags'].get('addr:housenumber') or ''} x={int(a.centroid.x) + w.ox} z={int(a.centroid.y) + w.oz}" for e, a in shut[:40]))
+
+
+def counts(w, osm, core, land, workers):
+    """Числа для одного окна города. core: x0, z0, x1, z1 в блоках мира, land: граница города там же."""
+    shape = (w.blocks.shape[0], w.blocks.shape[2])
+    out = Counter()
+    inside = lambda x, z: core[0] <= x + w.ox < core[2] and core[1] <= z + w.oz < core[3]
+    field = translate(land, -w.ox, -w.oz)
+    buildings = [(e, a) for e, a in osm.tagged("building") if e["tags"]["building"] not in ("no", "roof")]
+    homes = [(e, a) for e, a in buildings if a.area >= 12 and inside(a.centroid.x, a.centroid.y) and field.contains(a)]
+    for (_, a), got in zip(homes, walk_all(w, [a for _, a in homes], shape, workers)):
+        out["домов"] += 1
+        if not got:
+            out["негде стоять, от 60 м²"] += a.area >= 60
+            continue
+        out["с полом внутри"] += 1
+        out["можно войти"] += got[0]
+        if len(got) > 1:
+            out["многоэтажных"] += 1
+            out["можно на второй этаж или выше"] += any(got[1:])
+            out["можно на все этажи"] += all(got)
+    bmask = cover([a for _, a in buildings], shape)
+    for kind, (n, bad, _) in road_steps(w, osm, shape, bmask, inside).items():
+        out[f"шагов, {kind}"] += n
+        out[f"прыжков, {kind}"] += bad
+    i, k = max(core[0] - w.ox, 0), max(core[1] - w.oz, 0)
+    cut = np.s_[i : core[2] - w.ox, k : core[3] - w.oz]
+    here = raster(field.buffer(-2), shape)[cut]
+    bare = (w.blocks[cut[0], 1:, cut[1]] == w.air).all(1)
+    out["столбцов"] += here.sum()
+    out["пустых столбцов"] += (bare & here).sum()
+    have, data = sign_data(w)
+    ours = lambda p: core[0] <= p[0] < core[2] and core[1] <= p[2] < core[3]
+    out["табличек"] += sum(map(ours, have))
+    out["табличек с текстом"] += sum(bool(data.get(p)) for p in have if ours(p))
+    out["надписей без таблички"] += sum(map(ours, set(data) - have))
+    return Counter({k: int(v) for k, v in out.items()})
 
 
 def walls(osm, buildings):
@@ -130,7 +173,7 @@ def walls(osm, buildings):
     return exact / total, near / total
 
 
-def road_steps(w, osm, shape, bmask):
+def road_steps(w, osm, shape, bmask, inside=lambda x, z: True):
     """Идёт по осям улиц блок за блоком и считает места, где без прыжка не пройти (выше полублока)."""
     top, _ = surface(w)
     i, k = np.indices(top.shape)
@@ -150,7 +193,7 @@ def road_steps(w, osm, shape, bmask):
         for d in np.arange(0, ln.length, 0.5):
             q = ln.interpolate(d)
             c = (int(q.x), int(q.y))
-            if not (0 <= q.x < shape[0] and 0 <= q.y < shape[1]) or bmask[c] or top[c] <= 0:
+            if not (0 <= q.x < shape[0] and 0 <= q.y < shape[1]) or bmask[c] or top[c] <= 0 or not inside(*c):
                 prev = None
                 continue
             if prev and c != prev:
@@ -160,12 +203,11 @@ def road_steps(w, osm, shape, bmask):
                     st[1] += 1
                     st[2].append((c[0] + w.ox, c[1] + w.oz))
             prev = c
-    for k, (n, bad, where) in stat.items():
-        print(f"  {k:20} шагов {n:6}, из них прыжков {bad} ({bad / n:.2%})  {where[:6]}")
+    return stat
 
 
-def signs(w):
-    """Таблички: у каждой есть и блок, и текст."""
+def sign_data(w):
+    """Места табличек и их тексты."""
     blocks = w.ids(lambda n: n.endswith("wall_sign") or n.endswith("standing_sign"))[w.blocks]
     have = {(int(x) + w.ox, int(y) + MIN_Y, int(z) + w.oz) for x, y, z in np.argwhere(blocks)}
     data = {}
@@ -174,6 +216,12 @@ def signs(w):
             m = re.search(rb"FrontText.*?\x08\x04\x00Text(..)", raw, re.S)
             n = int.from_bytes(m[1], "little")
             data[tuple(map(int, pos))] = raw[m.end() : m.end() + n].decode()
+    return have, data
+
+
+def signs(w):
+    """Таблички: у каждой есть и блок, и текст."""
+    have, data = sign_data(w)
     lines = [ln for t in data.values() for ln in t.split("\n")]
     print(f"табличек {len(have)}, с текстом {sum(bool(data.get(p)) for p in have)}, данных без блока {len(set(data) - have)}, самая длинная строка {max(map(len, lines), default=0)}")
     for p, t in list(data.items())[:: max(1, len(data) // 6)][:6]:
@@ -277,7 +325,8 @@ def main(area, file=None):
         print(f"  {k:13} точек {n:5}  покрытие {c['ок'] / n:4.0%}  под крышей {c['крыша'] / n:4.0%}  прочее {c['прочее'] / n:4.0%}  в здании {c['здание'] / n:4.0%}  вода {c['вода'] / n:4.0%}  скачки ≥3 бл. {c['скачок']}")
 
     print("прыжки по осям улиц:")
-    road_steps(w, osm, shape, bmask)
+    for k, (n, bad, where) in road_steps(w, osm, shape, bmask).items():
+        print(f"  {k:20} шагов {n:6}, из них прыжков {bad} ({bad / n:.2%})  {where[:6]}")
 
     print("\n== Таблички")
     signs(w)
